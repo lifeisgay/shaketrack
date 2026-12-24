@@ -36,7 +36,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
             put("note", inputData.getString("note") ?: "")
         }
         return try {
-            Api.callBlocking(applicationContext, "add", body)
+            Prefs.saveDebts(applicationContext, Api.callBlocking(applicationContext, "add", body))
             Outbox.remove(applicationContext, id)
             Result.success()
         } catch (_: Exception) {
@@ -79,13 +79,26 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
             submit(ctx, id, workDataOf("id" to id, "op" to "delete"))
         }
 
-        private fun submit(ctx: Context, id: String, data: Data) {
+        /** Tries waiting entries again now, instead of when their next retry is due. */
+        fun retryNow(ctx: Context) {
+            val now = System.currentTimeMillis()
+            Outbox.all(ctx).filter { now - it.optLong("ts") > 30_000 }.forEach { e ->
+                val id = e.optString("id")
+                submit(ctx, id, workDataOf(
+                    "id" to id, "amount" to e.optDouble("amount"), "type" to e.optString("type"),
+                    "category" to e.optString("category"), "payment" to e.optString("payment"),
+                    "note" to e.optString("note"), "ts" to e.optLong("ts")
+                ), ExistingWorkPolicy.REPLACE)
+            }
+        }
+
+        private fun submit(ctx: Context, id: String, data: Data, policy: ExistingWorkPolicy = ExistingWorkPolicy.APPEND_OR_REPLACE) {
             val req = OneTimeWorkRequestBuilder<UploadWorker>()
                 .setInputData(data)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(ctx).enqueueUniqueWork("entry-$id", ExistingWorkPolicy.APPEND_OR_REPLACE, req)
+            WorkManager.getInstance(ctx).enqueueUniqueWork("entry-$id", policy, req)
         }
     }
 }

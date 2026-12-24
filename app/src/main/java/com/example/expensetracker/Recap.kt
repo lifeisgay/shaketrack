@@ -55,6 +55,8 @@ object Recap {
             abs(diff) < 1 -> "Spent ${Ui.money(spent)}, the same as $beforeName."
             else -> "Spent ${Ui.money(spent)}, ${Ui.money(abs(diff))} ${if (diff > 0) "more" else "less"} than $beforeName."
         }
+        val onCards = j.optDouble("card_spent", 0.0)
+        if (onCards > 0) out += "${Ui.money(onCards)} of that was on cards."
         now.maxByOrNull { it.value }?.let { out += "Most went on ${Ui.short(it.key)}, ${Ui.money(it.value)}." }
         if (hasBefore) {
             val then = amounts(prev.optJSONArray("categories"))

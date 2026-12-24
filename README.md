@@ -16,10 +16,16 @@ Everyone in the family signs in with their own Google account; the sheet owner i
   for the last one, until you tap Done. Tags you usually use at that hour come first. The Quick Settings tile and the notification's "Add now" do the same.
 - **Offline.** Entries are saved on the phone first and uploaded by WorkManager when there's internet. Until then they
   show under "Waiting to upload". Each entry has an ID, so a retry never duplicates a row.
+- **In step with each other.** While the app is open it asks the sheet every 8 seconds whether anything changed, and
+  reloads if so. Pull down to refresh at once.
+- **Cards:** a card purchase shows under "Spent on cards" and doesn't touch what's left. Paying the card's bill does.
+- **Borrowed** asks who the money came from, and **Loan repaid** lists everyone still owed so you can pick one. The name is
+  kept in the entry's note. Month shows what's left per person; someone fully repaid is struck through.
+- **Nicknames:** the admin taps someone under Settings → Family. They're kept in the sheet's `Nicknames` tab.
 - **Month:** what's left, where it went, everyday spending by day, limits, cards to pay and debt, for the family or one person.
 - **Limits:** the admin sets a monthly limit per tag. They're kept in the sheet's `Budgets` tab, created on first use.
 - **Recap:** past months open with a short summary, and a notification brings it on the 1st at 10 am.
-- **Entries:** tap to edit, hold to delete. **Settings** is behind your initial, top right.
+- **Entries:** tap to edit, hold (or Select) to pick several and delete them. **Settings** is behind your initial, top right.
 
 ## Look
 Colours and type live in `Ui.kt`; keep `res/values/colors.xml` in step with it. The font is IBM Plex Sans
@@ -76,6 +82,7 @@ If your OAuth app is still in *Testing*, also add them as test users in Google C
 - **Expenses**: Date, Type, Category, Amount, Payment, User, Net Amount, ID, Email (one row per entry).
 - **Lists**: expense categories, income categories, payment methods, family emails. Edit categories here; the app picks them up.
 - **Budgets**: tag and monthly limit.
+- **Nicknames**: email and nickname.
 - **Dashboard** / **Annual View**: built by `setup()` from the Expenses tab.
 
 ## Tuning the shake

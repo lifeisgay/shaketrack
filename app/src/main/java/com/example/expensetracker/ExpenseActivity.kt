@@ -1,6 +1,7 @@
 package com.example.expensetracker
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -10,6 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 
@@ -20,8 +22,8 @@ import android.widget.*
  *
  *  Payment: GPay, Cash, Card (Card reveals the user's cards; the specific card is stored)
  *  Spent on: everyday tags, the ones usual for this time of day first ("Things bought" asks what)
- *  Came in, Put away
- *  Rent, bills, card bills: one row that opens the rarely used tags
+ *  Came in ("Borrowed" asks who from), Put away
+ *  Rent, bills, card bills: one row that opens the rarely used tags ("Loan repaid" asks who to)
  */
 class ExpenseActivity : Activity() {
 
@@ -43,8 +45,6 @@ class ExpenseActivity : Activity() {
     private lateinit var payRow: LinearLayout
     private lateinit var cardRow: LinearLayout
     private lateinit var amountInput: EditText
-    private lateinit var noteBox: LinearLayout
-    private lateinit var noteInput: EditText
     private lateinit var fixedPanel: LinearLayout
     private lateinit var fixedToggle: LinearLayout
 
@@ -130,23 +130,9 @@ class ExpenseActivity : Activity() {
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
         renderPayments(plain)
 
-        // "Things bought": what was bought, then save
-        noteBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(8), 0, 0)
-        }
-        noteInput = Ui.input(this, "What did you buy?", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES)
-        noteBox.addView(noteInput, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(8) })
-        noteBox.addView(Ui.button(this, "Save") {
-            save("Expense", Prefs.THINGS_TAG, noteInput.text.toString().trim())
-        }.apply { setPadding(dp(20), 0, dp(20), 0) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
-
         val cardSet = cards.toSet()
         sheet.addView(section("Spent on"))
         sheet.addView(tagGrid(Prefs.byUsage(this, Prefs.expenseCategories(this)), "Expense"))
-        sheet.addView(noteBox)
 
         val incTags = Prefs.incomeCategories(this)
         if (incTags.isNotEmpty()) {
@@ -241,7 +227,6 @@ class ExpenseActivity : Activity() {
         val grid = GridLayout(this).apply { columnCount = 3 }
         val gap = dp(4)
         tags.forEach { tag ->
-            val asks = type == "Expense" && tag.equals(Prefs.THINGS_TAG, ignoreCase = true)
             val btn = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -249,9 +234,18 @@ class ExpenseActivity : Activity() {
                 setPadding(dp(4), dp(10), dp(4), dp(8))
                 background = Ui.pressable(this@ExpenseActivity, Ui.RAISED, 14)
                 isClickable = true
-                setOnClickListener { if (asks) askWhatWasBought() else save(type, tag, "") }
+                setOnClickListener {
+                    when {
+                        type == "Expense" && tag.equals(Prefs.THINGS_TAG, ignoreCase = true) ->
+                            ask("What did you buy?", "Phone charger", "") { save(type, tag, it) }
+                        tag.equals(Prefs.BORROW_TAG, ignoreCase = true) ->
+                            ask("Who did you borrow from?", "Name", "Enter their name") { save(type, tag, it) }
+                        tag.equals(Prefs.REPAY_TAG, ignoreCase = true) -> askWhoWasRepaid { save(type, tag, it) }
+                        else -> save(type, tag, "")
+                    }
+                }
                 addView(Ui.icon(this@ExpenseActivity, if (type == "Transfer") R.drawable.tag_card else Ui.tagIcon(tag), Ui.tagColor(tag), 24))
-                addView(Ui.text(this@ExpenseActivity, Ui.short(tag) + if (asks) "…" else "", 14f).apply {
+                addView(Ui.text(this@ExpenseActivity, Ui.short(tag), 14f).apply {
                     gravity = Gravity.CENTER
                     maxLines = 2
                     setPadding(0, dp(5), 0, 0)
@@ -278,12 +272,70 @@ class ExpenseActivity : Activity() {
         return grid
     }
 
-    private fun askWhatWasBought() {
+    /** Asks one thing about the entry before saving it. A non-empty [required] is the message when it's left blank. */
+    private fun ask(title: String, hint: String, required: String, onSave: (String) -> Unit) {
         if (!hasAmount()) return
-        noteBox.visibility = View.VISIBLE
-        noteInput.requestFocus()
-        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(noteInput, 0)
-        scroll.post { scroll.smoothScrollTo(0, noteBox.top - dp(80)) }
+        val input = Ui.input(this, hint, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES, 18f)
+        input.imeOptions = EditorInfo.IME_ACTION_DONE
+        val form = FrameLayout(this).apply { setPadding(dp(24), dp(12), dp(24), 0); addView(input) }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(form)
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        fun done() {
+            val t = input.text.toString().trim()
+            if (t.isEmpty() && required.isNotEmpty()) { input.error = required; return }
+            dlg.dismiss()
+            onSave(t)
+        }
+        input.setOnEditorActionListener { _, _, _ -> done(); true }
+        dlg.setOnShowListener { dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { done() } }
+        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dlg.show()
+        Ui.dress(dlg)
+        input.requestFocus()
+    }
+
+    /** Lists everyone still owed money, with what's left; picking one saves the repayment. */
+    private fun askWhoWasRepaid(onSave: (String) -> Unit) {
+        if (!hasAmount()) return
+        fun someoneElse() = ask("Who did you repay?", "Name", "Enter their name", onSave)
+        val owed = Prefs.owed(this)
+        if (owed.isEmpty()) { someoneElse(); return }
+        val value = amountInput.text.toString().trim().toDouble()
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), 0) }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Who did you repay?")
+            .setView(ScrollView(this).apply { addView(list) })
+            .setNegativeButton("Cancel", null)
+            .create()
+        fun row(label: String, left: String, onClick: () -> Unit) = list.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(54)
+            setPadding(dp(12), 0, dp(12), 0)
+            background = Ui.pressable(this@ExpenseActivity, 0, Ui.RADIUS)
+            isClickable = true
+            setOnClickListener { dlg.dismiss(); onClick() }
+            addView(Ui.text(this@ExpenseActivity, label, 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.amount(this@ExpenseActivity, left, 15f, Ui.MUTED))
+        })
+        owed.forEach { (name, left) ->
+            row(name.ifEmpty { "No name" }, "${Ui.money(left)} left") {
+                if (value <= left + 0.005) onSave(name)
+                else AlertDialog.Builder(this)
+                    .setTitle("That's more than you owe")
+                    .setMessage("${Ui.money(left)} is left for ${name.ifEmpty { "this loan" }}. Save ${Ui.money(value)} anyway?")
+                    .setPositiveButton("Save") { _, _ -> onSave(name) }
+                    .setNegativeButton("Cancel", null)
+                    .show().also { Ui.dress(it) }
+            }
+        }
+        row("Someone else", "") { someoneElse() }
+        dlg.show()
+        Ui.dress(dlg)
     }
 
     private fun hasAmount(): Boolean {
@@ -309,8 +361,6 @@ class ExpenseActivity : Activity() {
         // Ready for the next one; the payment method stays as it was
         amountInput.text.clear()
         amountInput.error = null
-        noteInput.text.clear()
-        noteBox.visibility = View.GONE
         renderAdded()
         amountInput.requestFocus()
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(amountInput, 0)
@@ -336,6 +386,8 @@ class ExpenseActivity : Activity() {
         lastRow.visibility = if (added.isEmpty()) View.GONE else View.VISIBLE
         added.lastOrNull()?.let {
             val what = when {
+                it.category.equals(Prefs.BORROW_TAG, ignoreCase = true) && it.note.isNotEmpty() -> "Borrowed from ${it.note},"
+                it.category.equals(Prefs.REPAY_TAG, ignoreCase = true) && it.note.isNotEmpty() -> "Repaid ${it.note},"
                 it.note.isNotEmpty() -> it.note
                 it.type == "Transfer" -> "${Ui.short(it.category)} bill"
                 else -> Ui.short(it.category)

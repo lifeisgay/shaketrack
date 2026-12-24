@@ -13,12 +13,15 @@ object Prefs {
     private const val DEFAULT_EXPENSES = "Food,Fuel,Transport,Tea & snacks,Miscellaneous,Things bought"
     private const val DEFAULT_INCOMES = "Salary,Passive income,Borrowed"
     private const val DEFAULT_SAVINGS = "Gold,Mutual funds / Investments,Bank / Cash savings"
-    private const val DEFAULT_FIXED = "Rent – Bangalore,Rent – Home (native),Electricity (EB) bill,Gas,Medicine,Maid salary,Mobile recharge,Loan repaid"
+    private const val DEFAULT_FIXED = "Rent – Bangalore,Rent V&B,Grocery,Electricity (EB) bill,Gas,Medicine,Maid salary,Mobile recharge,Loan repaid"
     private const val DEFAULT_CARDS = "ICICI card,Jupiter card,OneCard,Amazon Pay Later"
     private const val DEFAULT_PAYMENTS = "GPay,Cash,Card"
 
     /** The expense tag that asks what was bought. */
     const val THINGS_TAG = "Things bought"
+
+    /** Money in that's owed back; asks who it came from. */
+    const val BORROW_TAG = "Borrowed"
 
     /** Pays back debt; not spending. */
     const val REPAY_TAG = "Loan repaid"
@@ -86,6 +89,31 @@ object Prefs {
         join("fixed_categories")?.let { e.putString("fixed_categories", it) }
         join("cards")?.let { e.putString("cards", it) }
         e.apply()
+        saveDebts(c, j)
+    }
+
+    // --- Who the family owes ---
+    fun saveDebts(c: Context, j: JSONObject) {
+        j.optJSONArray("debts")?.let { sp(c).edit().putString("debts", it.toString()).commit() }
+    }
+
+    /** What's left to repay, per person ("" = no name was given), counting entries still waiting on this phone. */
+    fun owed(c: Context): List<Pair<String, Double>> {
+        val left = LinkedHashMap<String, Pair<String, Double>>()
+        fun add(name: String, amount: Double) {
+            val key = name.trim().lowercase()
+            val now = left[key]
+            left[key] = (now?.first ?: name.trim()) to ((now?.second ?: 0.0) + amount)
+        }
+        val a = try { JSONArray(sp(c).getString("debts", "[]")) } catch (_: Exception) { JSONArray() }
+        for (i in 0 until a.length()) a.getJSONObject(i).let { add(it.optString("name"), it.optDouble("left")) }
+        Outbox.all(c).forEach {
+            when {
+                it.optString("category").equals(BORROW_TAG, ignoreCase = true) -> add(it.optString("note"), it.optDouble("amount"))
+                it.optString("category").equals(REPAY_TAG, ignoreCase = true) -> add(it.optString("note"), -it.optDouble("amount"))
+            }
+        }
+        return left.values.filter { it.second > 0.005 }.sortedByDescending { it.second }
     }
 
     // --- Quick entry ---

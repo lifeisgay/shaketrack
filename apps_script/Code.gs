@@ -28,7 +28,7 @@ const EXPENSE_CATEGORIES = ["Food", "Fuel", "Transport", "Tea & snacks", "Miscel
 const INCOME_CATEGORIES = ["Salary", "Passive income", "Borrowed"];
 const SAVINGS_CATEGORIES = ["Gold", "Mutual funds / Investments", "Bank / Cash savings"];
 const FIXED_CATEGORIES = [
-  "Rent – Bangalore", "Rent – Home (native)", "Electricity (EB) bill", "Gas",
+  "Rent – Bangalore", "Rent V&B", "Grocery", "Electricity (EB) bill", "Gas",
   "Medicine", "Maid salary", "Mobile recharge", "Loan repaid"
 ];
 // Credit cards: payment options under "Card", and the card-bill tags under Fixed expenses
@@ -51,6 +51,10 @@ const L = { EXP: "A", INC: "B", PAY: "C", EMAILS: "D", CARDS: "E", SAV: "F", FIX
  *   Savings    gold, mutual funds, bank         -> saved, not spending
  *   Transfer   card bill paid (tag = card name) -> not spending: the card purchases already were
  *   Repayment  the "Loan repaid" tag            -> reduces "you owe", not spending
+ *
+ * What's left = income - spending that wasn't on a card - savings - card bills paid.
+ * A card purchase leaves the balance alone until its bill is paid.
+ * The note on a Borrowed or Repayment entry is the person: who it came from, who it went back to.
  */
 const TYPES = ["Income", "Borrowed", "Expense", "Fixed", "Savings", "Transfer", "Repayment"];
 
@@ -78,15 +82,18 @@ function doPost(e) {
 
     const me = sessionUser(d.token);
     switch (d.action) {
-      case "lists":         return json(Object.assign({ ok: true, me: me }, readLists()));
+      case "lists":         return json(Object.assign({ ok: true, me: me, debts: debts(readRows(expensesSheet())) }, readLists()));
       case "add":           return json(withLock(() => addEntry(me, d)));
+      case "check":         return json({ ok: true, rev: revision() });
       case "recent":        return json(recent(me));
       case "update":        return json(withLock(() => updateEntry(me, d)));
       case "delete":        return json(withLock(() => deleteEntry(me, d)));
+      case "delete_many":   return json(withLock(() => deleteEntries(me, d)));
       case "summary":       return json(summary(me, d));
       case "budget_set":    return json(withLock(() => setBudget(me, d)));
       case "members":       return json(listMembers(me));
       case "member_add":    return json(withLock(() => addMember(me, d)));
+      case "nickname_set":  return json(withLock(() => setNickname(me, d)));
       case "member_remove": return json(withLock(() => removeMember(me, d)));
       case "logout":        PropertiesService.getScriptProperties().deleteProperty("s:" + d.token); return json({ ok: true });
       default: throw new ApiError("Unknown action");
@@ -150,7 +157,7 @@ function login(d) {
 }
 
 function userInfo(email, name) {
-  return { email: email, name: name, admin: email === adminEmail() };
+  return { email: email, name: readNicknames()[email] || name, admin: email === adminEmail() };
 }
 
 function sessionUser(token) {
@@ -171,7 +178,41 @@ function requireAdmin(me) {
 
 function listMembers(me) {
   requireAdmin(me);
-  return { ok: true, admin: adminEmail(), members: memberEmails() };
+  return { ok: true, admin: adminEmail(), members: memberEmails(), nicknames: readNicknames() };
+}
+
+// Nicknames tab: Email | Nickname (editable in the sheet too)
+function readNicknames() {
+  const sh = book().getSheetByName("Nicknames");
+  const out = {};
+  if (sh) sh.getRange("A2:B").getValues().forEach(r => {
+    const email = String(r[0]).trim().toLowerCase(), nick = String(r[1]).trim();
+    if (email && nick) out[email] = nick;
+  });
+  return out;
+}
+
+/** Sets what the family sees instead of someone's Google name; empty goes back to that name. */
+function setNickname(me, d) {
+  requireAdmin(me);
+  const email = String(d.email || "").trim().toLowerCase();
+  if (memberEmails().indexOf(email) < 0) throw new ApiError("That person isn't on the family list");
+  // A leading = + - @ would turn the cell into a formula
+  const nick = String(d.nickname || "").replace(/\s+/g, " ").replace(/^[\s=+\-@']+/, "").trim().slice(0, 24);
+  const ss = book();
+  let sh = ss.getSheetByName("Nicknames");
+  if (!sh) {
+    sh = ss.insertSheet("Nicknames");
+    sh.getRange("A1:B1").setValues([["Email", "Nickname"]]).setFontWeight("bold").setBackground("#E2E8F0");
+    sh.setColumnWidth(1, 240);
+    sh.setColumnWidth(2, 160);
+  }
+  const all = readNicknames();
+  if (nick) all[email] = nick; else delete all[email];
+  const left = Object.keys(all).map(k => [k, all[k]]);
+  sh.getRange("A2:B").clearContent();
+  if (left.length) sh.getRange(2, 1, left.length, 2).setValues(left);
+  return listMembers(me);
 }
 
 function addMember(me, d) {
@@ -217,8 +258,8 @@ function listsSheet() {
 }
 
 function readLists() {
-  const l = listsSheet();
-  const col = c => l.getRange(c + "2:" + c).getValues().map(r => String(r[0]).trim()).filter(String);
+  const vals = listsSheet().getRange("A2:G").getValues();
+  const col = c => vals.map(r => String(r[c.charCodeAt(0) - 65]).trim()).filter(String);
   const or = (v, d) => v.length ? v : d;
   const cards = or(col(L.CARDS), CARDS);
   return {
@@ -276,11 +317,33 @@ function readRows(sh) {
   }));
 }
 
-function toApi(r) {
+function toApi(r, nicks) {
   return {
     id: r.id, ts: r.date.getTime(), type: r.type, category: r.category,
-    amount: r.amount, payment: r.payment, user: r.user, email: r.email, note: r.note
+    amount: r.amount, payment: r.payment, user: nicks[r.email] || r.user, short: shortName(r.email, r.user, nicks),
+    email: r.email, note: r.note
   };
+}
+
+/** The nickname, or the first word of the name. */
+function shortName(email, name, nicks) {
+  return nicks[email] || String(name).split(" ")[0];
+}
+
+/**
+ * Changes whenever the entries, lists, limits or nicknames do, including edits typed into the
+ * sheet. Open apps ask for it every few seconds and reload only when it's different.
+ */
+function revision() {
+  let h = 5381, n = 0;
+  ["Expenses", "Lists", "Budgets", "Nicknames"].forEach(name => {
+    const sh = book().getSheetByName(name);
+    const rows = sh ? sh.getLastRow() : 0;
+    const s = name + (rows ? JSON.stringify(sh.getRange(1, 1, rows, COL.NOTE).getValues()) : "");
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    n += s.length;
+  });
+  return h + "-" + n;
 }
 
 /** The tag decides Borrowed / Repayment; otherwise the section the app saved it from. */
@@ -291,9 +354,10 @@ function entryType(type, category) {
   return TYPES.indexOf(type) >= 0 ? type : "Expense";
 }
 
-function netAmount(type, amount) {
+/** What the entry does to the balance. A card purchase does nothing: paying the card's bill does. */
+function netAmount(type, amount, payment, cards) {
   if (type === "Income" || type === "Borrowed") return amount;
-  if (type === "Transfer") return 0;
+  if ((type === "Expense" || type === "Fixed") && cards.indexOf(payment) >= 0) return 0;
   return -amount;
 }
 
@@ -310,7 +374,7 @@ function cleanEntry(d) {
 function writeRow(sh, row, date, e, me, id) {
   sh.getRange(row, 1, 1, COL.NOTE).setValues([[
     date, e.type, e.category, e.amount, e.payment, me.name,
-    netAmount(e.type, e.amount), id, me.email, e.note
+    netAmount(e.type, e.amount, e.payment, readLists().cards), id, me.email, e.note
   ]]);
   sh.getRange(row, COL.DATE).setNumberFormat("dd-mmm-yyyy hh:mm");
   sh.getRange(row, COL.AMT).setNumberFormat('"₹"#,##0.00');
@@ -326,7 +390,34 @@ function addEntry(me, d) {
   const e = cleanEntry(d);
   const date = d.ts ? new Date(Number(d.ts)) : new Date();
   writeRow(sh, Math.max(lastDataRow(sh) + 1, 2), date, e, me, id);
-  return { ok: true, id: id };
+  const out = { ok: true, id: id };
+  if (e.type === "Borrowed" || e.type === "Repayment") out.debts = debts(readRows(sh));
+  return out;
+}
+
+/** What's owed to each person: borrowed, repaid and left. Names match whatever their capitals. */
+function debts(rows) {
+  const by = {};
+  rows.forEach(r => {
+    if (r.type !== "Borrowed" && r.type !== "Repayment") return;
+    const key = debtKey(r.note);
+    const p = by[key] = by[key] || { name: r.note.trim(), borrowed: 0, repaid: 0 };
+    if (r.type === "Borrowed") p.borrowed += r.amount; else p.repaid += r.amount;
+  });
+  const r2 = v => Math.round(v * 100) / 100;
+  return Object.keys(by).map(key => {
+    const p = by[key];
+    return { name: p.name, borrowed: r2(p.borrowed), repaid: r2(p.repaid), left: r2(p.borrowed - p.repaid) };
+  }).sort((a, b) => b.left - a.left);
+}
+
+function debtKey(name) {
+  return String(name).trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/** Everything still owed. Paying one person extra doesn't shrink what another is owed. */
+function totalOwed(list) {
+  return Math.max(0, list.reduce((sum, p) => sum + (p.name ? Math.max(0, p.left) : p.left), 0));
 }
 
 function findOwned(me, id) {
@@ -352,16 +443,36 @@ function deleteEntry(me, d) {
   return { ok: true };
 }
 
+/** Deletes several entries; none are deleted unless all of them may be. */
+function deleteEntries(me, d) {
+  const ids = (Array.isArray(d.ids) ? d.ids : []).map(String);
+  const sh = expensesSheet();
+  const rows = readRows(sh).filter(r => ids.indexOf(r.id) >= 0);
+  if (rows.some(r => !me.admin && r.email !== me.email)) throw new ApiError("You can only delete your own entries");
+  // From the bottom up, so the row numbers above stay right
+  rows.sort((a, b) => b.row - a.row).forEach(r => sh.deleteRow(r.row));
+  return { ok: true, deleted: rows.length };
+}
+
 function recent(me) {
-  const rows = readRows(expensesSheet())
+  const rev = revision(), nicks = readNicknames(); // rev first: a change while we read shows up as a new one
+  const every = readRows(expensesSheet());
+  const owed = {};
+  debts(every).forEach(p => owed[debtKey(p.name)] = Math.max(0, p.left));
+  const rows = every
     .filter(r => me.admin || r.email === me.email)
     .sort((a, b) => b.date - a.date)
     .slice(0, RECENT_LIMIT);
-  return { ok: true, entries: rows.map(toApi) };
+  return { ok: true, rev: rev, entries: rows.map(r => {
+    const o = toApi(r, nicks);
+    if (r.type === "Borrowed") o.left = owed[debtKey(r.note)]; // still owed to that person
+    return o;
+  }) };
 }
 
 /** Month totals for the app's Home tab, plus running debt and per-card balances. */
 function summary(me, d) {
+  const rev = revision(), nicks = readNicknames();
   const now = new Date();
   const year = Number(d.year) || now.getFullYear();
   const month = d.month !== undefined ? Number(d.month) : now.getMonth(); // 0-11
@@ -373,7 +484,7 @@ function summary(me, d) {
 
   const rows = readRows(expensesSheet());
   const persons = {};
-  rows.forEach(r => { const k = personKey(r); if (k) persons[k] = r.user || k.split("@")[0]; });
+  rows.forEach(r => { const k = personKey(r); if (k) persons[k] = nicks[k] || r.user || k.split("@")[0]; });
   const all = rows.filter(r => !who || personKey(r) === who);
   const inMonth = r => r.date >= start && r.date < end;
 
@@ -383,15 +494,14 @@ function summary(me, d) {
   const people = {};
   const cards = {};
   lists.cards.forEach(c => cards[c] = { name: c, spent: 0, paid: 0, due: 0 });
-  let owe = 0, count = 0;
+  let count = 0, cardSpent = 0;
+  const cash = {};    // spending that wasn't on a card, per tag
   const days = new Array(new Date(year, month + 1, 0).getDate()).fill(0); // everyday spending per day
   const prev = { count: 0, income: 0, expense: 0, savings: 0, cats: {} }; // the month before
 
   all.forEach(r => {
     // Running balances (all months up to the end of the selected one)
     if (r.date < end) {
-      if (r.type === "Borrowed") owe += r.amount;
-      if (r.type === "Repayment") owe -= r.amount;
       if ((r.type === "Expense" || r.type === "Fixed") && cards[r.payment]) cards[r.payment].due += r.amount;
       if (r.type === "Transfer" && cards[r.category]) cards[r.category].due -= r.amount;
     }
@@ -410,7 +520,10 @@ function summary(me, d) {
     if (r.type === "Expense") days[r.date.getDate() - 1] += r.amount;
     const b = bucket[r.type];
     if (b) cats[b][r.category] = (cats[b][r.category] || 0) + r.amount;
-    if ((r.type === "Expense" || r.type === "Fixed") && cards[r.payment]) cards[r.payment].spent += r.amount;
+    if (r.type === "Expense" || r.type === "Fixed") {
+      if (cards[r.payment]) { cards[r.payment].spent += r.amount; cardSpent += r.amount; }
+      else cash[r.category] = (cash[r.category] || 0) + r.amount;
+    }
     if (r.type === "Transfer" && cards[r.category]) cards[r.category].paid += r.amount;
     const key = personKey(r) || "Unknown";
     const p = people[key] = people[key] || { key: key, name: persons[key] || key, income: 0, expense: 0 };
@@ -418,16 +531,23 @@ function summary(me, d) {
     if (r.type === "Expense" || r.type === "Fixed") p.expense += r.amount;
   });
 
+  // Debts up to the end of the month: those still open, and those touched during it
+  const touched = {};
+  all.filter(inMonth).forEach(r => { if (r.type === "Borrowed" || r.type === "Repayment") touched[debtKey(r.note)] = true; });
+  const owedTo = debts(all.filter(r => r.date < end));
   const r2 = v => Math.round(v * 100) / 100;
   const sorted = o => Object.keys(o).map(k => ({ name: k, amount: r2(o[k]) })).sort((a, b) => b.amount - a.amount);
   return {
-    ok: true, year: year, month: month, scope: who ? d.scope : "family", count: count,
+    ok: true, rev: rev, year: year, month: month, scope: who ? d.scope : "family", count: count,
     income: r2(sum.Income),
     expense: r2(sum.Expense + sum.Fixed), // total spending
     everyday: r2(sum.Expense), fixed: r2(sum.Fixed),
     savings: r2(sum.Savings),
-    borrowed: r2(sum.Borrowed), repaid: r2(sum.Repayment), owe: r2(owe),
-    card_paid: r2(sum.Transfer),
+    borrowed: r2(sum.Borrowed), repaid: r2(sum.Repayment), owe: r2(totalOwed(owedTo)),
+    debts: owedTo.filter(p => p.left > 0.005 || touched[debtKey(p.name)]),
+    card_paid: r2(sum.Transfer), card_spent: r2(cardSpent),
+    cash_spent: r2(sum.Expense + sum.Fixed - cardSpent), cash_categories: sorted(cash),
+    left: r2(sum.Income - (sum.Expense + sum.Fixed - cardSpent) - sum.Savings - sum.Transfer),
     cards: Object.keys(cards).map(k => cards[k])
       .filter(c => c.spent || c.paid || Math.abs(c.due) > 0.005)
       .map(c => ({ name: c.name, spent: r2(c.spent), paid: r2(c.paid), due: r2(c.due) })),
@@ -436,7 +556,7 @@ function summary(me, d) {
     savings_categories: sorted(cats.Savings),
     income_categories: sorted(cats.Income),
     people: Object.keys(people).map(k => people[k]).sort((a, b) => b.expense - a.expense),
-    persons: Object.keys(persons).map(k => ({ key: k, name: persons[k], me: k === me.email })),
+    persons: Object.keys(persons).map(k => ({ key: k, name: persons[k], short: shortName(k, persons[k], nicks), me: k === me.email })),
     days: days.map(r2),
     budgets: readBudgets(),
     previous: {
@@ -491,6 +611,11 @@ function setBudget(me, d) {
 // ----------------------------------------------------------------------------
 function setup() {
   setupLists();
+  withLock(() => { // nobody's entry can arrive halfway through
+    renameTag("Rent – Home (native)", "Rent V&B");
+    addTag(L.FIXED, "Grocery");
+    refreshNetAmounts();
+  });
   buildDashboard();
   buildAnnualDashboard();
   // Remove the blank default tab of a brand-new spreadsheet
@@ -499,6 +624,38 @@ function setup() {
   if (blank && blank.getLastRow() === 0 && ss.getSheets().length > 1) ss.deleteSheet(blank);
   const dash = ss.getSheetByName("Dashboard");
   if (dash) { ss.setActiveSheet(dash); ss.moveActiveSheet(1); }
+}
+
+/** Renames a tag in the lists, the limits and every entry that uses it. */
+function renameTag(from, to) {
+  const swap = (sh, a1) => {
+    if (!sh) return;
+    const range = sh.getRange(a1), row = range.getRow(), col = range.getColumn();
+    range.getValues().forEach((r, i) => r.forEach((v, j) => {
+      if (String(v).trim() === from) sh.getRange(row + i, col + j).setValue(to);
+    }));
+  };
+  const ss = book();
+  swap(ss.getSheetByName("Lists"), "A2:G");
+  swap(ss.getSheetByName("Budgets"), "A2:A");
+  swap(ss.getSheetByName("Expenses"), "C2:C");
+}
+
+/** Adds a tag to the end of a Lists column, if it isn't there. */
+function addTag(col, tag) {
+  const l = listsSheet();
+  const vals = l.getRange(col + "2:" + col).getValues().map(r => String(r[0]).trim());
+  if (vals.indexOf(tag) >= 0) return;
+  let n = vals.length;
+  while (n && !vals[n - 1]) n--;
+  l.getRange(n + 2, col.charCodeAt(0) - 64).setValue(tag);
+}
+
+/** Works out the Net Amount column again for every entry. */
+function refreshNetAmounts() {
+  const sh = expensesSheet(), rows = readRows(sh), cards = readLists().cards;
+  if (rows.length) sh.getRange(2, COL.NET, rows.length, 1)
+    .setValues(rows.map(r => [netAmount(r.type, r.amount, r.payment, cards)]));
 }
 
 function setupLists() {
@@ -557,6 +714,12 @@ function sumTypes(types, extra) {
   return types.map(t => `IFERROR(SUMIFS(${XR.amt},${XR.type},"${t}"${extra ? "," + extra : ""}),0)`).join("+");
 }
 
+/** Spending paid with any card in the Lists tab, from one date up to (not including) another. */
+function cardSpend(from, to) {
+  return `SUMPRODUCT(((${XR.type}="Expense")+(${XR.type}="Fixed"))*(${XR.date}>=${from})*(${XR.date}<${to})*` +
+    `(${XR.pay}<>"")*ISNUMBER(MATCH(${XR.pay},Lists!$${L.CARDS}$2:$${L.CARDS}$50,0)),${XR.amt})`;
+}
+
 function colLetter(n) {
   let s = "";
   while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
@@ -607,18 +770,19 @@ function buildDashboard() {
       .setBackground("#F8FAFC");
     d.getRange(6, c0, 4, w).setBorder(true, true, true, true, false, false, BORDER_COL, SpreadsheetApp.BorderStyle.SOLID);
   };
+  const onCards = cardSpend("$C$4", "EDATE($C$4,1)");
   const owe = `(${sumTypes(["Borrowed"], `${XR.date},"<"&EDATE($C$4,1)`)})-(${sumTypes(["Repayment"], `${XR.date},"<"&EDATE($C$4,1)`)})`;
   kpi("B6:D6", "INCOME", BLUE, "#EFF6FF", `=${sumTypes(["Income"], month)}`,
     `="Borrowed this month: "&TEXT(${sumTypes(["Borrowed"], month)},"#,##0")`);
   kpi("E6:G6", "SPENT (EVERYDAY + FIXED)", RED, "#FEF2F2", `=${sumTypes(["Expense", "Fixed"], month)}`,
-    `=IF(B7=0,"",TEXT(E7/B7,"0%")&" of income")`);
+    `="On cards: "&TEXT(${onCards},"#,##0")`);
   kpi("I6:K6", "SAVED", VIOLET, "#F5F3FF", `=${sumTypes(["Savings"], month)}`,
     `=IF(B7=0,"",TEXT(I7/B7,"0%")&" of income")`);
-  kpi("L6:N6", "LEFT", GREEN, "#F0FDF4", `=B7-E7-I7`, `="You owe (all time): "&TEXT(${owe},"#,##0")`);
+  kpi("L6:N6", "LEFT", GREEN, "#F0FDF4", `=B7-(E7-${onCards})-I7-(${sumTypes(["Transfer"], month)})`, `="You owe (all time): "&TEXT(${owe},"#,##0")`);
   d.getRange("L7").setNumberFormat('"₹"#,##0.00;[Red]-"₹"#,##0.00'); // red when overspent
 
   d.getRange("B10:N10").merge().setFormula(
-    `="Card bills paid this month: "&TEXT(${sumTypes(["Transfer"], month)},"#,##0")&"   ·   Loan repaid: "&TEXT(${sumTypes(["Repayment"], month)},"#,##0")&"   (neither is counted as spending)"`
+    `="Card bills paid this month: "&TEXT(${sumTypes(["Transfer"], month)},"#,##0")&"   ·   Loan repaid: "&TEXT(${sumTypes(["Repayment"], month)},"#,##0")&"   ·   Card purchases come off Left when the bill is paid"`
   ).setFontColor("#475569").setFontSize(9).setFontStyle("italic");
 
   // Category tables follow the Lists tab live: edit tags there and these update.
@@ -774,11 +938,15 @@ function buildAnnualDashboard() {
   a.getRange(s, 1, 1, 14).merge().setValue("SUMMARY").setBackground("#14532D").setFontColor("#FFFFFF").setFontWeight("bold");
   const rows = [
     ["TOTAL SPENDING", m => `=${colLetter(m + 2)}${expTot}+${colLetter(m + 2)}${fixTot}`],
-    ["LEFT (income − spending − savings)", m => `=${colLetter(m + 2)}${incTot}-${colLetter(m + 2)}${s + 1}-${colLetter(m + 2)}${savTot}`],
+    ["LEFT (cards count when the bill is paid)", m => {
+      const c = colLetter(m + 2); // income - (spending - on cards) - savings - card bills
+      return `=${c}${incTot}-(${c}${s + 1}-${c}${s + 7})-${c}${savTot}-${c}${s + 6}`;
+    }],
     ["SAVINGS RATE", m => `=IF(${colLetter(m + 2)}${incTot}=0,"",${colLetter(m + 2)}${savTot}/${colLetter(m + 2)}${incTot})`],
     ["BORROWED", m => `=${sumTypes(["Borrowed"], inMonth(m))}`],
     ["LOAN REPAID", m => `=${sumTypes(["Repayment"], inMonth(m))}`],
-    ["CARD BILLS PAID (not spending)", m => `=${sumTypes(["Transfer"], inMonth(m))}`]
+    ["CARD BILLS PAID (not spending)", m => `=${sumTypes(["Transfer"], inMonth(m))}`],
+    ["SPENT ON CARDS", m => `=${cardSpend(mStart(m), `EDATE(${mStart(m)},1)`)}`]
   ];
   rows.forEach((def, i) => {
     const r = s + 1 + i, f = [];
