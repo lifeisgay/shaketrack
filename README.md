@@ -9,12 +9,21 @@ Everyone in the family signs in with their own Google account; the sheet owner i
   checks the email is on the family list (`Lists!D`). The app then gets its own session token.
   There is no shared password.
 - **Admin** = the Google account that owns the Apps Script (the account it runs as). The admin can add or
-  remove family members in the app (Settings → Family members), and can see, edit and delete everyone's entries.
+  remove family members in the app (Settings → Family), and can see, edit and delete everyone's entries.
 - **Members** see the family dashboard and can edit or delete only their own entries.
 - **Shake to add.** A small foreground service watches the accelerometer while the screen is on.
-  Three quick, firm shakes open the add screen. The Quick Settings tile and the notification's "Add now" do the same.
-- **Offline.** Entries are queued with WorkManager and uploaded when there's internet. Each entry has an ID, so a retry never duplicates a row.
-- **In the app:** Dashboard (month by month, family or only me), Recent (tap to edit/delete), Settings.
+  Three quick, firm shakes open the add screen. It stays open so you can add several entries, with Undo
+  for the last one, until you tap Done. Tags you usually use at that hour come first. The Quick Settings tile and the notification's "Add now" do the same.
+- **Offline.** Entries are saved on the phone first and uploaded by WorkManager when there's internet. Until then they
+  show under "Waiting to upload". Each entry has an ID, so a retry never duplicates a row.
+- **Month:** what's left, where it went, everyday spending by day, limits, cards to pay and debt, for the family or one person.
+- **Limits:** the admin sets a monthly limit per tag. They're kept in the sheet's `Budgets` tab, created on first use.
+- **Recap:** past months open with a short summary, and a notification brings it on the 1st at 10 am.
+- **Entries:** tap to edit, hold to delete. **Settings** is behind your initial, top right.
+
+## Look
+Colours and type live in `Ui.kt`; keep `res/values/colors.xml` in step with it. The font is IBM Plex Sans
+(SIL Open Font License, `third_party/IBM-Plex-Sans-OFL.txt`).
 
 ## One-time setup
 
@@ -60,12 +69,13 @@ The key lives at `app/shaketrack.keystore` (git-ignored, don't commit it, keep a
   notifications, and turn off battery optimization.
 
 ## Adding family members
-Admin: app → Settings → Family members → type their Gmail → Add. (Or type emails into `Lists!D` in the sheet.)
+Admin: app → Settings → Family → type their Gmail → Add. (Or type emails into `Lists!D` in the sheet.)
 If your OAuth app is still in *Testing*, also add them as test users in Google Cloud.
 
 ## Sheet layout
 - **Expenses**: Date, Type, Category, Amount, Payment, User, Net Amount, ID, Email (one row per entry).
 - **Lists**: expense categories, income categories, payment methods, family emails. Edit categories here; the app picks them up.
+- **Budgets**: tag and monthly limit.
 - **Dashboard** / **Annual View**: built by `setup()` from the Expenses tab.
 
 ## Tuning the shake

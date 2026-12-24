@@ -3,6 +3,8 @@ package com.example.expensetracker
 import android.content.Context
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -10,20 +12,22 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import org.json.JSONObject
-import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * Posts one entry to the sheet. WorkManager keeps it queued while offline and retries.
+ * Sends one entry to the sheet, or takes one back. WorkManager keeps the job while offline
+ * and retries until the sheet confirms it, so a weak signal or a busy sheet never loses an entry.
  * Each entry carries a client-made id, so a retry never creates a duplicate row.
  */
 class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
 
     override fun doWork(): Result {
         if (!Prefs.isSignedIn(applicationContext)) return Result.retry() // wait for sign-in
+        val id = inputData.getString("id") ?: return Result.failure()
+        if (inputData.getString("op") == "delete") return takeBack(id)
         val body = JSONObject().apply {
-            put("id", inputData.getString("id"))
+            put("id", id)
             put("amount", inputData.getDouble("amount", 0.0))
             put("type", inputData.getString("type") ?: "Expense")
             put("category", inputData.getString("category") ?: "Miscellaneous")
@@ -33,43 +37,55 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
         }
         return try {
             Api.callBlocking(applicationContext, "add", body)
+            Outbox.remove(applicationContext, id)
             Result.success()
-        } catch (e: ApiException) {
-            // Signed out / removed: keep it queued so it uploads after signing in again.
-            if (e.auth) Result.retry() else Result.failure()
-        } catch (_: IOException) {
-            Result.retry()
         } catch (_: Exception) {
             Result.retry()
         }
     }
 
-    companion object {
-        const val TAG = "upload"
+    private fun takeBack(id: String): Result = try {
+        Api.callBlocking(applicationContext, "delete", JSONObject().put("id", id))
+        Outbox.confirmGone(applicationContext, id)
+        Result.success()
+    } catch (e: ApiException) {
+        // Already gone from the sheet is what we wanted
+        if (!e.auth && e.message.orEmpty().startsWith("Entry not found")) {
+            Outbox.confirmGone(applicationContext, id)
+            Result.success()
+        } else Result.retry()
+    } catch (_: Exception) {
+        Result.retry()
+    }
 
-        fun enqueue(ctx: Context, amount: Double, type: String, category: String, payment: String, note: String = "") {
+    companion object {
+        /** Queues an entry and returns its id. */
+        fun enqueue(ctx: Context, amount: Double, type: String, category: String, payment: String, note: String = ""): String {
+            val id = UUID.randomUUID().toString()
+            val ts = System.currentTimeMillis()
+            Outbox.put(ctx, JSONObject()
+                .put("id", id).put("amount", amount).put("type", type).put("category", category)
+                .put("payment", payment).put("note", note).put("ts", ts))
+            submit(ctx, id, workDataOf(
+                "id" to id, "amount" to amount, "type" to type, "category" to category,
+                "payment" to payment, "note" to note, "ts" to ts
+            ))
+            return id
+        }
+
+        /** Takes an entry back. Runs after its upload (same queue), so the two can't cross. */
+        fun undo(ctx: Context, id: String) {
+            Outbox.takeBack(ctx, id)
+            submit(ctx, id, workDataOf("id" to id, "op" to "delete"))
+        }
+
+        private fun submit(ctx: Context, id: String, data: Data) {
             val req = OneTimeWorkRequestBuilder<UploadWorker>()
-                .setInputData(
-                    workDataOf(
-                        "id" to UUID.randomUUID().toString(),
-                        "amount" to amount,
-                        "type" to type,
-                        "category" to category,
-                        "payment" to payment,
-                        "note" to note,
-                        "ts" to System.currentTimeMillis()
-                    )
-                )
-                .addTag(TAG)
+                .setInputData(data)
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(ctx).enqueue(req)
+            WorkManager.getInstance(ctx).enqueueUniqueWork("entry-$id", ExistingWorkPolicy.APPEND_OR_REPLACE, req)
         }
-
-        /** Number of entries saved on the phone but not yet in the sheet. */
-        fun pendingCount(ctx: Context): Int = try {
-            WorkManager.getInstance(ctx).getWorkInfosByTag(TAG).get().count { !it.state.isFinished }
-        } catch (_: Exception) { 0 }
     }
 }

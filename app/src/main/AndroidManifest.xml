@@ -41,6 +41,7 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:windowSoftInputMode="stateVisible|adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode"
             android:theme="@style/Theme.ExpenseTracker.Dialog" />
 
         <!-- TRIGGER 1: shake the phone -->

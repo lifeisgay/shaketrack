@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -30,30 +31,40 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * The app: Google sign-in, then three tabs on a bottom bar (thumb-reachable):
- *  - Home: this month's money for the family (or just me)
- *  - Recent: latest entries; tap to edit, long-press to delete
- *  - Settings: shake trigger, permissions, account, and (admin) family members
- * The round + button opens the quick-add sheet from any tab.
+ * The app: Google sign-in, then
+ *  - Month: this month's money for the family, me or one person
+ *  - Entries: the latest entries; tap to edit, hold to delete
+ *  - Add: opens the quick-add sheet
+ * Settings (shake, permissions, family members, account) is behind the name at the top.
  */
 class MainActivity : Activity() {
 
     private val scope = MainScope()
     private fun dp(v: Int) = Ui.dp(this, v)
 
-    private var tab = 0
+    private var tab = MONTH
     private val month: Calendar = Calendar.getInstance().apply { set(Calendar.DAY_OF_MONTH, 1) }
-    private var mineOnly = false
+    /** Whose month: null = the family, "me", or a person's key from the sheet. */
+    private var person: String? = null
     private var signInMessage: String? = null
     private var firstResume = true
+    private var stripShown: String? = null
 
     private lateinit var body: LinearLayout
     private lateinit var scroller: ScrollView
-    private var fab: View? = null
+    private lateinit var title: TextView
+    private lateinit var arrows: LinearLayout
+    private lateinit var nameLink: TextView
     private val navItems = mutableListOf<LinearLayout>()
+
+    /** Reloads the open tab as entries reach the sheet. */
+    private val outboxListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        runOnUiThread { if (::body.isInitialized && navItems.isNotEmpty() && tab != SETTINGS) showTab(tab, keepScroll = true) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Ui.loadFonts(this)
         render()
         Updater.check(this, scope) // offers a newer build from GitHub Releases, if any
     }
@@ -64,10 +75,23 @@ class MainActivity : Activity() {
         if (Prefs.isSignedIn(this)) {
             ShakeService.start(this)
             Api.refreshLists(this)
+            Recap.schedule(this)
+            Outbox.prefs(this).registerOnSharedPreferenceChangeListener(outboxListener)
             // Coming back (after adding an entry or granting a permission): reload the tab
-            if (!firstResume && ::body.isInitialized && navItems.isNotEmpty()) showTab(tab)
+            if (!firstResume && ::body.isInitialized && navItems.isNotEmpty()) showTab(tab, keepScroll = true)
         }
         firstResume = false
+    }
+
+    override fun onPause() {
+        Outbox.prefs(this).unregisterOnSharedPreferenceChangeListener(outboxListener)
+        super.onPause()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (navItems.isNotEmpty() && tab != MONTH) showTab(MONTH)
+        else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     override fun onDestroy() {
@@ -107,35 +131,18 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Shown in place of "Loading…" when a tab couldn't load. */
+    /** Shown when a tab couldn't load and there's nothing saved to show instead. */
     private fun showError(holder: LinearLayout, msg: String) {
         if (!holder.isAttachedToWindow) return
         holder.removeAllViews()
-        holder.addView(Ui.card(this).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(Ui.icon(this@MainActivity, R.drawable.ic_cloud_off, Ui.MUTED, 36).apply {
-                (layoutParams as LinearLayout.LayoutParams).gravity = Gravity.CENTER_HORIZONTAL
-            })
-            addView(Ui.text(this@MainActivity, msg, 16f, Ui.MUTED).apply {
-                gravity = Gravity.CENTER
-                setPadding(0, dp(8), 0, dp(14))
-            })
-            addView(Ui.button(this@MainActivity, "Retry", primary = false) { showTab(tab) },
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)))
-        })
+        holder.addView(Ui.text(this, msg, 16f, Ui.SOFT).apply { setPadding(0, dp(32), 0, dp(16)) })
+        holder.addView(Ui.button(this, "Try again", primary = false) { showTab(tab) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)))
     }
 
     // =========================================================================
     // Sign-in / not configured
     // =========================================================================
-
-    /** Logo mark + wordmark. */
-    private fun brandRow(sizeSp: Float) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        addView(Ui.logo(this@MainActivity, 32))
-        addView(Ui.text(this@MainActivity, "ShakeTrack", sizeSp, bold = true).apply { setPadding(dp(12), 0, 0, 0) })
-    }
 
     private fun page() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -144,28 +151,24 @@ class MainActivity : Activity() {
 
     private fun notConfiguredScreen() {
         val root = page()
-        root.addView(brandRow(28f))
-        root.addView(Ui.card(this).apply {
-            addView(Ui.text(this@MainActivity,
-                "This build isn't connected to a sheet yet.\n\nFill in script_url and google_web_client_id in app/src/main/res/values/config.xml, then rebuild.",
-                16f, Ui.MUTED))
-        })
+        root.addView(Ui.text(this, "ShakeTrack", 28f))
+        root.addView(Ui.text(this,
+            "This build isn't connected to a sheet yet.\n\nFill in script_url and google_web_client_id in app/src/main/res/values/config.xml, then rebuild.",
+            16f, Ui.MUTED).apply { setPadding(0, dp(16), 0, 0) })
         setContentView(ScrollView(this).apply { setBackgroundColor(Ui.BG); addView(root) })
     }
 
     private fun signInScreen() {
         navItems.clear()
-        val root = page().apply { gravity = Gravity.CENTER_HORIZONTAL }
-        root.addView(Ui.space(this, 56))
-        root.addView(Ui.logo(this, 72).apply { (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(20) })
-        root.addView(Ui.text(this, "ShakeTrack", 32f, bold = true).apply { gravity = Gravity.CENTER })
-        root.addView(Ui.text(this, "Family expenses in one Google Sheet.\nShake your phone, type the amount, tap a tag.", 16f, Ui.MUTED).apply {
-            gravity = Gravity.CENTER
+        val root = page()
+        root.addView(Ui.space(this, 96))
+        root.addView(Ui.text(this, "ShakeTrack", 34f))
+        root.addView(Ui.text(this, "Shake your phone, type the amount, tap a tag. It lands in the family's Google Sheet.", 16f, Ui.MUTED).apply {
             setLineSpacing(0f, 1.2f)
-            setPadding(0, dp(8), 0, dp(40))
+            setPadding(0, dp(10), 0, dp(40))
         })
 
-        val status = Ui.text(this, signInMessage ?: "", 15f, Ui.RED).apply { gravity = Gravity.CENTER }
+        val status = Ui.text(this, signInMessage ?: "", 15f, Ui.RED)
         lateinit var btn: Button
         btn = Ui.button(this, "Sign in with Google") {
             btn.isEnabled = false
@@ -178,7 +181,7 @@ class MainActivity : Activity() {
                         status.text = ""
                     } else {
                         signInMessage = null
-                        tab = 0
+                        tab = MONTH
                         askNotificationPermission()
                         render()
                         ShakeService.start(this@MainActivity)
@@ -194,407 +197,626 @@ class MainActivity : Activity() {
                 btn.isEnabled = true
             }
         }
-        root.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)))
+        root.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52)))
         root.addView(status.apply { setPadding(0, dp(18), 0, 0) })
-        root.addView(Ui.text(this, "Only family members the admin has added can sign in.", 14f, Ui.FAINT).apply {
-            gravity = Gravity.CENTER; setPadding(0, dp(28), 0, 0)
+        root.addView(Ui.text(this, "Only family members the admin has added can sign in.", 14f, Ui.MUTED).apply {
+            setPadding(0, dp(20), 0, 0)
         })
         setContentView(ScrollView(this).apply { setBackgroundColor(Ui.BG); addView(root) })
     }
 
     // =========================================================================
-    // Main shell: header, content, bottom bar, + button
+    // Main shell: title line, content, bottom bar
     // =========================================================================
 
     private fun mainScreen() {
-        val frame = FrameLayout(this).apply { setBackgroundColor(Ui.BG) }
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Ui.BG) }
 
-        // Header
+        // Title (the month, or the tab), month arrows, and the name that opens Settings
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(6))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(14), dp(12), 0)
         }
-        header.addView(brandRow(22f))
-        val who = Prefs.name(this).ifEmpty { Prefs.email(this) } + if (Prefs.isAdmin(this)) "  ·  Admin" else ""
-        header.addView(Ui.text(this, who, 14f, Ui.MUTED).apply { setPadding(dp(44), 0, 0, 0) })
-        column.addView(header)
+        title = Ui.text(this, "", 26f).apply { typeface = Ui.BOLD }.apply { maxLines = 1 }
+        arrows = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Ui.iconButton(this@MainActivity, R.drawable.ic_chevron_left, "Previous month", Ui.MUTED) { month.add(Calendar.MONTH, -1); showTab(MONTH) })
+            addView(Ui.iconButton(this@MainActivity, R.drawable.ic_chevron_right, "Next month", Ui.MUTED) { month.add(Calendar.MONTH, 1); showTab(MONTH) })
+        }
+        val name = Prefs.name(this).trim()
+        nameLink = Ui.text(this, name.take(1).uppercase().ifEmpty { "?" }, 16f, Ui.TEXT, bold = true).apply {
+            gravity = Gravity.CENTER
+            background = Ui.pressable(this@MainActivity, Ui.RAISED, 20)
+            contentDescription = "Settings"
+            setOnClickListener { showTab(SETTINGS) }
+        }
+        header.addView(title)
+        header.addView(arrows)
+        header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        header.addView(nameLink, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(6) })
+        column.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)))
 
         body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(6), dp(16), dp(110)) // room for the + button
+            setPadding(dp(16), 0, dp(16), dp(28))
         }
         scroller = ScrollView(this).apply { addView(body); isVerticalScrollBarEnabled = false }
         column.addView(scroller, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Bottom navigation
         navItems.clear()
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Ui.SURFACE)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(12), dp(8), dp(16), dp(10))
         }
-        listOf(R.drawable.ic_home to "Home", R.drawable.ic_list to "Recent", R.drawable.ic_settings to "Settings").forEachIndexed { i, (icon, label) ->
+        listOf(R.drawable.ic_month to "Month", R.drawable.ic_entries to "Entries").forEachIndexed { i, (icon, label) ->
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 isClickable = true
-                contentDescription = label
+                background = Ui.pressable(this@MainActivity, 0, 14)
                 setOnClickListener { showTab(i) }
-                // Pill indicator behind the icon (Material 3 navigation bar)
-                addView(FrameLayout(this@MainActivity).apply {
-                    addView(Ui.icon(this@MainActivity, icon, Ui.MUTED), FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
-                }, LinearLayout.LayoutParams(dp(64), dp(32)))
-                addView(Ui.text(this@MainActivity, label, 12f, Ui.MUTED).apply {
-                    typeface = Ui.MEDIUM
-                    gravity = Gravity.CENTER
-                    setPadding(0, dp(4), 0, 0)
-                })
+                addView(Ui.icon(this@MainActivity, icon, Ui.MUTED, 22))
+                addView(Ui.text(this@MainActivity, label, 13f, Ui.MUTED).apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
             }
             navItems.add(item)
-            nav.addView(item, LinearLayout.LayoutParams(0, dp(64), 1f))
+            nav.addView(item, LinearLayout.LayoutParams(0, dp(52), 1f))
         }
-        column.addView(View(this).apply { setBackgroundColor(Ui.LINE) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
-        column.addView(nav)
-        frame.addView(column)
-
-        // Floating + button, bottom-right above the bar
-        val fab = FrameLayout(this).apply {
-            this@MainActivity.fab = this
-            addView(Ui.icon(this@MainActivity, R.drawable.ic_add, 0xFFFFFFFF.toInt(), 28), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
-            background = Ui.pressable(this@MainActivity, Ui.ACCENT_STRONG, 18)
-            elevation = dp(8).toFloat()
-            contentDescription = "Add entry"
+        nav.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            background = Ui.pressable(this@MainActivity, Ui.ACCENT, 16, ripple = 0x33000000)
             setOnClickListener { startActivity(Intent(this@MainActivity, ExpenseActivity::class.java)) }
-        }
-        frame.addView(fab, FrameLayout.LayoutParams(dp(60), dp(60)).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            rightMargin = dp(20)
-            bottomMargin = dp(92)
-        })
+            addView(Ui.icon(this@MainActivity, R.drawable.ic_add, Ui.BG, 22))
+            addView(Ui.text(this@MainActivity, "Add", 16f, Ui.BG, bold = true).apply { setPadding(dp(6), 0, dp(4), 0) })
+        }, LinearLayout.LayoutParams(0, dp(52), 1.2f).apply { leftMargin = dp(8) })
+        column.addView(nav)
 
-        setContentView(frame)
+        setContentView(column)
         showTab(tab)
     }
 
-    private fun showTab(i: Int) {
+    private fun showTab(i: Int, keepScroll: Boolean = false) {
+        val y = if (keepScroll && i == tab) scroller.scrollY else 0
         tab = i
         navItems.forEachIndexed { idx, item ->
-            val on = idx == i
-            val pill = item.getChildAt(0) as FrameLayout
-            pill.background = if (on) Ui.round(this, Ui.ACCENT_SOFT, 16) else null
-            (pill.getChildAt(0) as ImageView).imageTintList = android.content.res.ColorStateList.valueOf(if (on) Ui.ACCENT else Ui.MUTED)
-            (item.getChildAt(1) as TextView).apply {
-                setTextColor(if (on) Ui.TEXT else Ui.MUTED)
-                typeface = if (on) Ui.BOLD else Ui.MEDIUM
-            }
+            val color = if (idx == i) Ui.ACCENT else Ui.MUTED
+            (item.getChildAt(0) as ImageView).imageTintList = android.content.res.ColorStateList.valueOf(color)
+            (item.getChildAt(1) as TextView).setTextColor(if (idx == i) Ui.TEXT else Ui.MUTED)
+            item.isSelected = idx == i
         }
-        fab?.visibility = if (i == 2) View.GONE else View.VISIBLE // not needed on Settings
+        arrows.visibility = if (i == MONTH) View.VISIBLE else View.GONE
+        nameLink.visibility = if (i == SETTINGS) View.INVISIBLE else View.VISIBLE
+        title.text = when (i) {
+            MONTH -> {
+                val thisYear = month.get(Calendar.YEAR) == Calendar.getInstance().get(Calendar.YEAR)
+                SimpleDateFormat(if (thisYear) "MMMM" else "MMM yyyy", Locale.getDefault()).format(month.time)
+            }
+            ENTRIES -> "Entries"
+            else -> "Settings"
+        }
         body.removeAllViews()
-        scroller.scrollTo(0, 0)
         when (i) {
-            0 -> dashboardTab()
-            1 -> recentTab()
+            MONTH -> monthTab()
+            ENTRIES -> entriesTab()
             else -> settingsTab()
         }
+        // Saved figures are drawn straight away, so the old position is still there to return to
+        scroller.post { scroller.scrollTo(0, y) }
     }
 
-    private fun loading() = Ui.text(this, "Loading…", 15f, Ui.MUTED).apply {
-        gravity = Gravity.CENTER; setPadding(0, dp(40), 0, 0)
-    }
+    private fun loading() = Ui.text(this, "Loading…", 15f, Ui.MUTED).apply { setPadding(0, dp(32), 0, 0) }
 
-    // =========================================================================
-    // Home (dashboard)
-    // =========================================================================
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-    private fun dashboardTab() {
-        // Month switcher
-        val nav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(4), 0, dp(10))
+    /**
+     * Shows the last saved reply at once, then the fresh one. If the sheet can't be reached,
+     * the saved one stays with a line saying how old it is.
+     */
+    private fun load(cacheKey: String, action: String, params: JSONObject, forTab: Int, holder: LinearLayout, fill: (JSONObject) -> Unit) {
+        val saved = Prefs.cached(this, cacheKey)
+        if (saved != null) fill(saved) else holder.addView(loading())
+        launch({ msg ->
+            when {
+                tab != forTab || !holder.isAttachedToWindow -> {}
+                saved == null -> showError(holder, msg)
+                else -> {
+                    val at = SimpleDateFormat("d MMM, h:mm a", Locale.getDefault()).format(Date(saved.optLong("savedAt")))
+                    holder.addView(Ui.text(this, "Can't reach the sheet. Showing $at.", 14f, Ui.AMBER).apply { setPadding(0, dp(8), 0, dp(8)) }, 0)
+                }
+            }
+        }) {
+            val j = Api.call(this@MainActivity, action, params)
+            Prefs.putCache(this@MainActivity, cacheKey, j)
+            if (tab != forTab || !holder.isAttachedToWindow) return@launch
+            holder.removeAllViews()
+            fill(j)
         }
-        val monthLabel = SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(month.time)
-        nav.addView(Ui.iconButton(this, R.drawable.ic_chevron_left, "Previous month") { month.add(Calendar.MONTH, -1); showTab(0) },
-            LinearLayout.LayoutParams(dp(48), dp(48)))
-        nav.addView(Ui.text(this, monthLabel, 19f, bold = true).apply { gravity = Gravity.CENTER },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        nav.addView(Ui.iconButton(this, R.drawable.ic_chevron_right, "Next month") { month.add(Calendar.MONTH, 1); showTab(0) },
-            LinearLayout.LayoutParams(dp(48), dp(48)))
-        body.addView(nav)
+    }
 
-        // Family / Only me
-        val toggle = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        toggle.addView(Ui.chip(this, "Family", !mineOnly) { mineOnly = false; showTab(0) },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-        toggle.addView(Ui.chip(this, "Only me", mineOnly) { mineOnly = true; showTab(0) },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        body.addView(toggle)
+    // =========================================================================
+    // Month
+    // =========================================================================
 
-        val holder = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        holder.addView(loading())
+    private fun monthTab() {
+        val who = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        body.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(who) })
+        val holder = column()
         body.addView(holder)
 
-        val reqYear = month.get(Calendar.YEAR)
-        val reqMonth = month.get(Calendar.MONTH)
-        launch({ showError(holder, it) }) {
-            val j = Api.call(this@MainActivity, "summary", JSONObject()
-                .put("year", reqYear).put("month", reqMonth).put("scope", if (mineOnly) "me" else "family"))
-            if (tab != 0 || !holder.isAttachedToWindow) return@launch
-            holder.removeAllViews()
-            fillDashboard(holder, j)
+        val y = month.get(Calendar.YEAR)
+        val m = month.get(Calendar.MONTH)
+        val params = JSONObject().put("year", y).put("month", m)
+        when (val p = person) {
+            null -> params.put("scope", "family")
+            "me" -> params.put("scope", "me")
+            else -> params.put("scope", "person").put("person", p)
+        }
+        renderPeople(who, null)
+        load("month:$y-$m:${person ?: "family"}", "summary", params, MONTH, holder) { j ->
+            renderPeople(who, j.optJSONArray("persons"))
+            fillMonth(holder, j)
         }
     }
 
-    private fun fillDashboard(holder: LinearLayout, j: JSONObject) {
-        val income = j.optDouble("income", 0.0)
+    /** Family, Me, then everyone else who has logged something. */
+    private fun renderPeople(row: LinearLayout, persons: JSONArray?) {
+        row.removeAllViews()
+        val options = mutableListOf<Pair<String?, String>>(null to "Family", "me" to "Me")
+        if (persons != null) for (k in 0 until persons.length()) {
+            val p = persons.getJSONObject(k)
+            if (!p.optBoolean("me")) options.add(p.optString("key") to p.optString("name").substringBefore(' '))
+        }
+        options.forEach { (key, label) ->
+            val on = person == key
+            row.addView(FrameLayout(this).apply { // 48dp to touch, 36dp to look at
+                isClickable = true
+                setOnClickListener { person = key; showTab(MONTH) }
+                addView(Ui.text(this@MainActivity, label, 14f, if (on) Ui.TEXT else Ui.MUTED, bold = on).apply {
+                    gravity = Gravity.CENTER
+                    isSelected = on
+                    setPadding(dp(16), 0, dp(16), 0)
+                    if (on) background = Ui.round(this@MainActivity, Ui.RAISED, 18)
+                }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36), Gravity.CENTER))
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+        }
+    }
+
+    private fun fillMonth(holder: LinearLayout, j: JSONObject) {
+        val now = Calendar.getInstance()
+        val monthsAgo = (now.get(Calendar.YEAR) - month.get(Calendar.YEAR)) * 12 + now.get(Calendar.MONTH) - month.get(Calendar.MONTH)
         val spent = j.optDouble("expense", 0.0) // everyday + fixed
-        val saved = j.optDouble("savings", 0.0)
-        val owe = j.optDouble("owe", 0.0)
-        val left = income - spent - saved
-        val count = j.optInt("count")
 
-        // Hero: what's left this month
-        val hero = Ui.card(this).apply { background = Ui.round(this@MainActivity, Ui.ACCENT_SOFT, 22, Ui.LINE) }
-        hero.addView(Ui.label(this, "Left this month", Ui.ACCENT).apply { setPadding(0, 0, 0, dp(4)) })
-        hero.addView(Ui.amount(this, Ui.money(left), 38f, if (left >= 0) Ui.TEXT else Ui.RED))
-        hero.addView(Ui.text(this, "Income − spent − saved  ·  $count entries", 14f, Ui.MUTED).apply { setPadding(0, dp(4), 0, 0) })
-        holder.addView(hero)
-
-        // 2 × 2: Income, Spent, Saved, You owe
-        fun pair(a: View, b: View) = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(12), 0, 0) // the cards' own margins are replaced by the weight params
-            addView(a, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { rightMargin = dp(10) })
-            addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-        }
-        val rate = if (income > 0) "${((saved / income) * 100).toInt()}% of income" else null
-        holder.addView(pair(kpi("Income", income, Ui.GREEN, null), kpi("Spent", spent, Ui.RED, "Everyday + fixed")))
-        holder.addView(pair(kpi("Saved", saved, Ui.VIOLET, rate),
-            kpi("You owe", owe, Ui.AMBER, if (owe > 0) "Borrowed − repaid, all time" else "No debt")))
-
-        // Credit cards: spent this month and still to pay (spent − bills paid, all time)
-        val cards = j.optJSONArray("cards")
-        if (cards != null && cards.length() > 0) {
-            val c = Ui.card(this)
-            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            head.addView(Ui.icon(this, R.drawable.ic_card, Ui.BLUE, 20))
-            head.addView(Ui.label(this, "Credit cards").apply { setPadding(dp(10), 0, 0, 0) },
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            head.addView(Ui.text(this, "To pay", 13f, Ui.FAINT))
-            c.addView(head, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
-            for (k in 0 until cards.length()) {
-                val card = cards.getJSONObject(k)
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, dp(8)) }
-                val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                names.addView(Ui.text(this, card.optString("name"), 16f))
-                val sub = mutableListOf("spent ${Ui.money(card.optDouble("spent"))} this month")
-                if (card.optDouble("paid") > 0) sub.add("paid ${Ui.money(card.optDouble("paid"))}")
-                names.addView(Ui.text(this, sub.joinToString("  ·  "), 13f, Ui.MUTED))
-                row.addView(names, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                val due = card.optDouble("due")
-                row.addView(Ui.amount(this, Ui.money(maxOf(due, 0.0)), 17f, if (due > 0.005) Ui.TEXT else Ui.GREEN))
-                c.addView(row)
+        val spentBy = LinkedHashMap<String, Double>()
+        for (key in listOf("expense_categories", "fixed_categories")) {
+            val a = j.optJSONArray(key) ?: continue
+            for (k in 0 until a.length()) {
+                val o = a.getJSONObject(k)
+                if (o.optString("name") != Prefs.REPAY_TAG) spentBy.merge(o.optString("name"), o.optDouble("amount"), Double::plus)
             }
-            c.addView(Ui.text(this, "Card bills aren't counted as spending: the purchases already were.", 13f, Ui.FAINT).apply {
-                setPadding(0, dp(6), 0, 0)
-            })
-            holder.addView(c)
         }
+        val byTag = spentBy.entries.sortedByDescending { it.value }.map { it.key to it.value }
 
-        if (count == 0) {
-            holder.addView(Ui.card(this).apply {
-                addView(Ui.text(this@MainActivity, "Nothing logged this month yet.\nShake your phone or tap the add button to log the first one.", 16f, Ui.MUTED).apply {
-                    setLineSpacing(0f, 1.2f)
+        holder.addView(monthPanel(j.optDouble("income", 0.0), spent, j.optDouble("savings", 0.0), byTag))
+
+        val waiting = Outbox.all(this).size
+        if (waiting > 0) holder.addView(Ui.text(this,
+            "$waiting ${if (waiting == 1) "entry" else "entries"} waiting to upload, not counted here yet.", 14f, Ui.AMBER)
+            .apply { setPadding(dp(4), dp(12), 0, 0) })
+
+        // A finished month gets its recap; the first week of a month links back to the last one
+        if (monthsAgo > 0) {
+            val lines = Recap.lines(j)
+            if (lines.isNotEmpty()) {
+                holder.addView(Ui.heading(this, "Recap"))
+                holder.addView(Ui.panel(this).apply {
+                    lines.forEachIndexed { i, line ->
+                        if (i > 0) addView(Ui.hairline(this@MainActivity))
+                        addView(Ui.text(this@MainActivity, line, 15f, if (i == 0) Ui.TEXT else Ui.SOFT).apply {
+                            setLineSpacing(0f, 1.15f)
+                            setPadding(0, dp(11), 0, dp(11))
+                        })
+                    }
                 })
-            })
-            return
+            }
+        } else if (monthsAgo == 0 && now.get(Calendar.DAY_OF_MONTH) <= 7) {
+            val last = (month.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
+            val name = SimpleDateFormat("MMMM", Locale.getDefault()).format(last.time)
+            holder.addView(Ui.space(this, 12))
+            holder.addView(Ui.panel(this).apply { addView(tapRow("$name recap") { month.add(Calendar.MONTH, -1); showTab(MONTH) }) })
         }
 
-        breakdownIfAny(holder, "Everyday expenses", j.optJSONArray("expense_categories"), j.optDouble("everyday"), Ui.RED)
-        breakdownIfAny(holder, "Fixed expenses", j.optJSONArray("fixed_categories"), 0.0, Ui.AMBER)
-        breakdownIfAny(holder, "Savings", j.optJSONArray("savings_categories"), saved, Ui.VIOLET)
-        breakdownIfAny(holder, "Income and borrowing", j.optJSONArray("income_categories"), 0.0, Ui.GREEN)
+        val days = j.optJSONArray("days")
+        if (days != null && j.optDouble("everyday") > 0) {
+            val today = if (monthsAgo == 0) now.get(Calendar.DAY_OF_MONTH) else 0
+            holder.addView(dayPanel((0 until days.length()).map { days.optDouble(it) }, today, j.optDouble("everyday")))
+        }
+
+        if (spentBy.isNotEmpty()) {
+            holder.addView(Ui.heading(this, "Where it went"))
+            val panel = Ui.panel(this).also { holder.addView(it) }
+            byTag.forEach { (name, amt) ->
+                panel.addView(barRow(name, Ui.money(amt), amt / byTag.first().second, Ui.tagColor(name)))
+            }
+        }
+
+        // Limits are for the family's spending together
+        j.optJSONArray("budgets")?.let { if (person == null) limits(holder, it, spentBy) }
+
+        val cards = j.optJSONArray("cards") ?: JSONArray()
+        val due = (0 until cards.length()).map { cards.getJSONObject(it) }.filter { it.optDouble("due") > 0.005 }
+        if (due.isNotEmpty()) rows(holder, "Cards to pay",
+            due.map { Line(Ui.short(it.optString("name")), it.optDouble("due"), R.drawable.tag_card) })
+
+        val owe = j.optDouble("owe", 0.0)
+        val borrowed = j.optDouble("borrowed", 0.0)
+        val repaid = j.optDouble("repaid", 0.0)
+        if (owe > 0.005 || borrowed > 0 || repaid > 0) rows(holder, "Debt", listOfNotNull(
+            Line("Owed", owe, R.drawable.tag_other),
+            if (borrowed > 0) Line("Borrowed this month", borrowed, R.drawable.tag_borrow) else null,
+            if (repaid > 0) Line("Repaid this month", repaid, R.drawable.tag_repay) else null))
+
+        val put = j.optJSONArray("savings_categories") ?: JSONArray()
+        if (put.length() > 0) rows(holder, "Put away", (0 until put.length()).map { put.getJSONObject(it) }
+            .map { Line(Ui.short(it.optString("name")), it.optDouble("amount"), Ui.tagIcon(it.optString("name")), Ui.tagColor(it.optString("name"))) })
 
         val people = j.optJSONArray("people")
-        if (!mineOnly && people != null && people.length() > 1) {
-            val c = Ui.card(this)
-            c.addView(Ui.label(this, "Spent by person"))
-            var max = 1.0
-            for (k in 0 until people.length()) max = maxOf(max, people.getJSONObject(k).optDouble("expense"))
-            for (k in 0 until people.length()) {
-                val p = people.getJSONObject(k)
-                c.addView(barRow(p.optString("name"), p.optDouble("expense"), p.optDouble("expense") / max, Ui.RED,
-                    "in ${Ui.money(p.optDouble("income"))}"))
+        if (person == null && people != null && people.length() > 1) rows(holder, "Who spent it",
+            (0 until people.length()).map { people.getJSONObject(it) }
+                .map { Line(it.optString("name"), it.optDouble("expense"), R.drawable.tag_person, Ui.byName(it.optString("name"))) })
+
+        if (j.optInt("count") == 0) holder.addView(Ui.text(this, "No entries this month.", 16f, Ui.MUTED).apply { setPadding(dp(4), dp(24), 0, 0) })
+    }
+
+    /**
+     * What's left, over one strip that is the whole month's income: a piece for each tag it was
+     * spent on, a piece for what was put away, and the empty end is what's left.
+     */
+    private fun monthPanel(income: Double, spent: Double, saved: Double, byTag: List<Pair<String, Double>>): View {
+        val left = income - spent - saved
+        val panel = Ui.panel(this, padDp = 20).apply {
+            setPadding(paddingLeft, dp(18), paddingRight, dp(18))
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
+        }
+        // Someone who only logs spending has nothing to be over: lead with what they spent
+        val spender = person != null && income == 0.0 && spent > 0
+        panel.addView(Ui.text(this, if (spender) "Spent" else if (left >= 0) "Left" else "Overspent", 15f, Ui.MUTED))
+        panel.addView(Ui.amount(this, Ui.money(if (spender) spent else left), 44f, if (spender || left >= 0) Ui.TEXT else Ui.RED).apply { typeface = Ui.BOLD; letterSpacing = -0.025f })
+
+        val whole = maxOf(income, spent + saved)
+        if (whole > 0) {
+            class Piece(val v: Double, val color: Int, val icon: Int?)
+            val pieces = byTag.take(5).mapTo(mutableListOf()) { (t, v) -> Piece(v, Ui.tagColor(t), Ui.tagIcon(t)) }
+            byTag.drop(5).sumOf { it.second }.let { if (it > 0) pieces += Piece(it, Ui.NOTE_500, null) }
+            if (saved > 0) pieces += Piece(saved, Ui.GOLD, R.drawable.tag_gold)
+            if (left > 0) pieces += Piece(left, Ui.RAISED, null)
+            val strip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                contentDescription = "Spent ${Ui.money(spent)}, saved ${Ui.money(saved)}, of ${Ui.money(income)} earned"
+                pieces.forEachIndexed { i, p ->
+                    addView(FrameLayout(this@MainActivity).apply {
+                        background = Ui.round(this@MainActivity, p.color, 7)
+                        if (p.icon != null && p.v / whole > 0.11) addView(Ui.icon(this@MainActivity, p.icon, Ui.BG, 20),
+                            FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                    }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, maxOf((p.v / whole).toFloat(), 0.015f))
+                        .apply { if (i > 0) leftMargin = dp(3) })
+                }
             }
-            holder.addView(c)
+            panel.addView(strip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(14); bottomMargin = dp(18) })
+            // Laid out once per month or person opened, not on every refresh
+            val key = "${month.get(Calendar.YEAR)}-${month.get(Calendar.MONTH)}-$person"
+            if (key != stripShown) {
+                stripShown = key
+                for (i in 0 until strip.childCount) strip.getChildAt(i).apply {
+                    alpha = 0f; translationX = -dp(14).toFloat()
+                    animate().alpha(1f).translationX(0f).setStartDelay(60L * i).setDuration(260).start()
+                }
+            }
+        }
+
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            listOf("Earned" to income, "Spent" to spent, "Saved" to saved).forEach { (label, v) ->
+                addView(column().apply {
+                    addView(Ui.text(this@MainActivity, label, 14f, Ui.MUTED))
+                    addView(Ui.amount(this@MainActivity, Ui.money(v), 17f).apply { typeface = Ui.MEDIUM; setPadding(0, dp(2), 0, 0) })
+                }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+        })
+        return panel
+    }
+
+    /** Everyday spending for each day of the month. Rent and bills are left out: they'd flatten the rest. */
+    private fun dayPanel(days: List<Double>, today: Int, total: Double): View {
+        val panel = Ui.panel(this).apply {
+            setPadding(paddingLeft, dp(16), paddingRight, dp(14))
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
+        }
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Ui.text(this@MainActivity, "Everyday spending", 15f, Ui.SOFT, bold = true), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.amount(this@MainActivity, Ui.money(total), 15f).apply { typeface = Ui.MEDIUM })
+        })
+        val max = days.max().coerceAtLeast(1.0)
+        val height = dp(72)
+        val top = days.indexOf(days.max()) + 1
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            contentDescription = "Highest on day $top, ${Ui.money(days.max())}"
+            days.forEachIndexed { i, v ->
+                val h = if (v > 0) maxOf((height * v / max).toInt(), dp(4)) else dp(2)
+                val color = when { i + 1 == today -> Ui.ACCENT; v > 0 -> Ui.MUTED; else -> Ui.LINE_STRONG }
+                addView(View(this@MainActivity).apply { background = Ui.round(this@MainActivity, color, 2) },
+                    LinearLayout.LayoutParams(0, h, 1f).apply { leftMargin = dp(1); rightMargin = dp(1) })
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height).apply { topMargin = dp(14) })
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Ui.text(this@MainActivity, "1", 12f, Ui.MUTED), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.text(this@MainActivity, "Most on the ${ordinal(top)}, ${Ui.money(days.max())}", 12f, Ui.MUTED))
+            addView(Ui.text(this@MainActivity, "${days.size}", 12f, Ui.MUTED).apply { gravity = Gravity.END },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
+        return panel
+    }
+
+    private fun ordinal(n: Int) = "$n" + when { n in 11..13 -> "th"; n % 10 == 1 -> "st"; n % 10 == 2 -> "nd"; n % 10 == 3 -> "rd"; else -> "th" }
+
+    private class Line(val label: String, val value: Double, val icon: Int, val color: Int = Ui.NOTE_500)
+
+    /** A headed panel of icon, label and amount rows. */
+    private fun rows(holder: LinearLayout, heading: String, lines: List<Line>) {
+        holder.addView(Ui.heading(this, heading))
+        val panel = Ui.panel(this).also { holder.addView(it) }
+        lines.forEachIndexed { i, l ->
+            if (i > 0) panel.addView(insetLine())
+            panel.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(58)
+                addView(Ui.tile(this@MainActivity, l.icon, l.color))
+                addView(Ui.text(this@MainActivity, l.label, 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                addView(Ui.amount(this@MainActivity, Ui.money(l.value), 16f).apply { typeface = Ui.MEDIUM })
+            })
         }
     }
 
-    /** Adds a category breakdown card when it has rows. A total of 0 means "sum of the rows". */
-    private fun breakdownIfAny(holder: LinearLayout, heading: String, arr: JSONArray?, total: Double, color: Int) {
-        if (arr == null || arr.length() == 0) return
-        var t = total
-        if (t <= 0) for (k in 0 until arr.length()) t += arr.getJSONObject(k).optDouble("amount")
-        holder.addView(breakdown(heading, arr, t, color))
-    }
+    /** Hairline that starts after the icon. */
+    private fun insetLine() = Ui.hairline(this).apply { (layoutParams as LinearLayout.LayoutParams).leftMargin = dp(54) }
 
-    private fun lineItem(label: String, value: Double, color: Int) = LinearLayout(this).apply {
+    private fun tapRow(label: String, onClick: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(6), 0, dp(6))
-        addView(Ui.text(this@MainActivity, label, 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        addView(Ui.amount(this@MainActivity, Ui.money(value), 16f, color))
+        minimumHeight = dp(48)
+        isClickable = true
+        background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
+        setOnClickListener { onClick() }
+        addView(Ui.text(this@MainActivity, label, 16f, Ui.ACCENT), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(Ui.icon(this@MainActivity, R.drawable.ic_chevron_right, Ui.MUTED, 20))
     }
 
-    private fun kpi(label: String, value: Double, color: Int, sub: String?) = Ui.card(this).apply {
-        addView(Ui.label(this@MainActivity, label, color).apply { setPadding(0, 0, 0, dp(4)) })
-        addView(Ui.amount(this@MainActivity, Ui.money(value), 22f))
-        if (sub != null) addView(Ui.text(this@MainActivity, sub, 12f, Ui.FAINT).apply { setPadding(0, dp(2), 0, 0) })
-    }
-
-    private fun breakdown(heading: String, arr: JSONArray?, total: Double, color: Int): View {
-        val c = Ui.card(this)
-        c.addView(Ui.label(this, heading))
-        if (arr == null) return c
-        for (k in 0 until arr.length()) {
-            val o = arr.getJSONObject(k)
-            val amt = o.optDouble("amount")
-            val frac = if (total > 0) amt / total else 0.0
-            c.addView(barRow(o.optString("name"), amt, frac, color, "${(frac * 100).toInt()}%"))
-        }
-        return c
-    }
-
-    private fun barRow(label: String, amount: Double, frac: Double, color: Int, note: String): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(8)) }
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Ui.text(this, label, 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(Ui.text(this, note, 13f, Ui.MUTED).apply { setPadding(0, 0, dp(12), 0) })
-        top.addView(Ui.amount(this, Ui.money(amount), 16f))
-        row.addView(top)
-        val f = frac.coerceIn(0.0, 1.0).toFloat()
-        val track = LinearLayout(this).apply {
+    /** Icon, name and amount over a thin bar. */
+    private fun barRow(tag: String, value: String, frac: Double, color: Int): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(9), 0, dp(9)) }
+        row.addView(Ui.tile(this, Ui.tagIcon(tag), Ui.tagColor(tag)))
+        val right = column()
+        right.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = Ui.round(this@MainActivity, Ui.SURFACE_2, 5)
-        }
-        track.addView(View(this).apply { background = Ui.round(this@MainActivity, color, 5) },
-            LinearLayout.LayoutParams(0, dp(8), maxOf(f, 0.01f)))
-        track.addView(View(this), LinearLayout.LayoutParams(0, dp(8), maxOf(1f - f, 0f)))
-        row.addView(track, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(8) })
+            addView(Ui.text(this@MainActivity, Ui.short(tag), 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.amount(this@MainActivity, value, 16f).apply { typeface = Ui.MEDIUM })
+        })
+        val f = frac.coerceIn(0.0, 1.0).toFloat()
+        right.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = Ui.round(this@MainActivity, Ui.RAISED, 3)
+            addView(View(this@MainActivity).apply { background = Ui.round(this@MainActivity, color, 3) },
+                LinearLayout.LayoutParams(0, dp(5), f))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, dp(5), 1f - f))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(5)).apply { topMargin = dp(7) })
+        row.addView(right, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         return row
     }
 
-    // =========================================================================
-    // Recent entries: tap = edit, long-press = delete
-    // =========================================================================
+    // --- Monthly limits -------------------------------------------------------
 
-    private fun recentTab() {
-        val pendingNote = Ui.text(this, "", 15f, Ui.AMBER).apply {
-            visibility = View.GONE
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = Ui.round(this@MainActivity, Ui.AMBER_SOFT, 14)
+    private fun limits(holder: LinearLayout, budgets: JSONArray, spentBy: Map<String, Double>) {
+        val admin = Prefs.isAdmin(this)
+        if (budgets.length() == 0 && !admin) return
+        holder.addView(Ui.heading(this, "Limits"))
+        val panel = Ui.panel(this).also { holder.addView(it) }
+        for (k in 0 until budgets.length()) {
+            val b = budgets.getJSONObject(k)
+            val name = b.optString("name")
+            val limit = b.optDouble("limit")
+            val used = spentBy[name] ?: 0.0
+            val color = when { used > limit -> Ui.RED; used >= limit * 0.8 -> Ui.AMBER; else -> Ui.tagColor(name) }
+            panel.addView(barRow(name, "${Ui.money(used)} of ${Ui.money(limit)}", used / limit, color).apply {
+                if (admin) setOnClickListener { limitDialog(name, limit) }
+            })
         }
-        body.addView(pendingNote, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(6); bottomMargin = dp(6)
-        })
-        body.addView(Ui.text(this,
-            (if (Prefs.isAdmin(this)) "Latest family entries." else "Your latest entries.") + "  Tap to edit · hold to delete",
-            14f, Ui.MUTED).apply { setPadding(dp(4), dp(6), 0, dp(10)) })
+        if (admin) panel.addView(tapRow("Set a limit") { limitDialog(null, 0.0) })
+    }
 
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        list.addView(loading())
-        body.addView(list)
+    /** [tag] null: pick the tag as well. */
+    private fun limitDialog(tag: String?, current: Double) {
+        val form = column().apply { setPadding(dp(24), dp(8), dp(24), 0) }
+        val tags = Prefs.expenseCategories(this) + Prefs.fixedCategories(this).filter { it != Prefs.REPAY_TAG }
+        val pick = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, tags.map { Ui.short(it) })
+            minimumHeight = dp(48)
+        }
+        if (tag == null) { form.addView(fieldLabel("Tag")); form.addView(pick) }
+        form.addView(fieldLabel("Limit each month"))
+        val amount = Ui.input(this, "₹", InputType.TYPE_CLASS_NUMBER, 20f).apply { if (current > 0) setText(current.toLong().toString()) }
+        form.addView(amount)
 
-        launch({ showError(list, it) }) {
-            val pending = withContext(Dispatchers.IO) { UploadWorker.pendingCount(this@MainActivity) }
-            if (pending > 0) {
-                pendingNote.text = "$pending ${if (pending == 1) "entry is" else "entries are"} saved on this phone and will upload when you're online."
-                pendingNote.visibility = View.VISIBLE
+        fun send(name: String, limit: Double, dlg: AlertDialog) = launch {
+            Api.call(this@MainActivity, "budget_set", JSONObject().put("category", name).put("limit", limit))
+            dlg.dismiss()
+            showTab(MONTH, keepScroll = true)
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (tag == null) "Set a limit" else "${Ui.short(tag)} limit")
+            .setView(form)
+            .setPositiveButton("Save", null)
+            .setNegativeButton("Cancel", null)
+            .apply { if (tag != null) setNeutralButton("Remove", null) }
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val v = amount.text.toString().toDoubleOrNull()
+                if (v == null || v <= 0) { amount.error = "Enter an amount"; return@setOnClickListener }
+                send(tag ?: tags[pick.selectedItemPosition], v, dlg)
             }
-            val j = Api.call(this@MainActivity, "recent")
-            if (tab != 1 || !list.isAttachedToWindow) return@launch
-            list.removeAllViews()
-            val arr = j.optJSONArray("entries") ?: JSONArray()
-            if (arr.length() == 0) {
-                list.addView(Ui.card(this@MainActivity, 0).apply { addView(Ui.text(this@MainActivity, "No entries yet.", 16f, Ui.MUTED)) })
-                return@launch
+            if (tag != null) dlg.getButton(AlertDialog.BUTTON_NEUTRAL).apply {
+                setTextColor(Ui.RED)
+                setOnClickListener { send(tag, 0.0, dlg) }
             }
-            val fmt = SimpleDateFormat("d MMM, h:mm a", Locale.getDefault())
-            var lastDay = ""
-            val dayFmt = SimpleDateFormat("EEEE, d MMM", Locale.getDefault())
-            for (k in 0 until arr.length()) {
-                val e = arr.getJSONObject(k)
-                val day = dayFmt.format(Date(e.optLong("ts")))
-                if (day != lastDay) {
-                    list.addView(Ui.label(this@MainActivity, day).apply { setPadding(dp(4), dp(14), 0, dp(8)) })
-                    lastDay = day
-                }
-                list.addView(entryRow(e, fmt))
+        }
+        // Straight to typing the amount
+        dlg.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        dlg.show()
+        Ui.dress(dlg)
+        amount.requestFocus()
+        amount.setSelection(amount.text.length)
+    }
+
+    // =========================================================================
+    // Entries: tap = edit, hold = delete
+    // =========================================================================
+
+    private fun entriesTab() {
+        val holder = column()
+        body.addView(holder)
+        load("entries", "recent", JSONObject(), ENTRIES, holder) { j ->
+            val sent = j.optJSONArray("entries") ?: JSONArray()
+            Prefs.learnHabits(this, sent)
+            val inSheet = (0 until sent.length()).map { sent.getJSONObject(it) }
+                .filter { !Outbox.takenBack(this, it.optString("id")) }
+            val ids = inSheet.map { it.optString("id") }.toSet()
+
+            val waiting = Outbox.all(this).filter { it.optString("id") !in ids }
+            if (waiting.isNotEmpty()) {
+                holder.addView(Ui.heading(this, "Waiting to upload").apply { setTextColor(Ui.AMBER) })
+                addEntries(holder, waiting) { e -> confirmTakeBack(e) }
+            }
+            if (inSheet.isEmpty() && waiting.isEmpty()) {
+                holder.addView(Ui.text(this, "No entries yet.", 16f, Ui.MUTED).apply { setPadding(0, dp(32), 0, 0) })
+            }
+            inSheet.groupBy { dayName(it.optLong("ts")) }.forEach { (day, entries) ->
+                val out = entries.filter { it.optString("type") in listOf("Expense", "Fixed") }.sumOf { it.optDouble("amount") }
+                holder.addView(LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(Ui.heading(this@MainActivity, day), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    if (out > 0) addView(Ui.heading(this@MainActivity, "${Ui.money(out)} spent").apply {
+                        setTextColor(Ui.MUTED); typeface = Ui.REGULAR
+                        setPadding(0, paddingTop, dp(4), paddingBottom)
+                    })
+                })
+                addEntries(holder, entries, null)
             }
         }
     }
 
-    /** Look of each entry type: colors, amount sign and a short label shown in the row. */
-    private data class TypeStyle(val fg: Int, val bg: Int, val sign: Int, val tag: String?)
-
-    private fun styleOf(type: String) = when (type) {
-        "Income" -> TypeStyle(Ui.GREEN, Ui.GREEN_SOFT, +1, null)
-        "Borrowed" -> TypeStyle(Ui.AMBER, Ui.AMBER_SOFT, +1, "borrowed")
-        "Savings" -> TypeStyle(Ui.VIOLET, Ui.VIOLET_SOFT, 0, "saved")
-        "Transfer" -> TypeStyle(Ui.BLUE, Ui.BLUE_SOFT, 0, "card bill")
-        "Repayment" -> TypeStyle(Ui.AMBER, Ui.AMBER_SOFT, 0, "loan repaid")
-        "Fixed" -> TypeStyle(Ui.TEXT, Ui.SURFACE_2, -1, "fixed")
-        else -> TypeStyle(Ui.TEXT, Ui.SURFACE_2, -1, null)
+    private fun dayName(ts: Long): String {
+        val c = Calendar.getInstance()
+        fun same(t: Calendar) = Calendar.getInstance().apply { timeInMillis = ts }.let {
+            it.get(Calendar.YEAR) == t.get(Calendar.YEAR) && it.get(Calendar.DAY_OF_YEAR) == t.get(Calendar.DAY_OF_YEAR)
+        }
+        if (same(c)) return "Today"
+        c.add(Calendar.DAY_OF_YEAR, -1)
+        if (same(c)) return "Yesterday"
+        return SimpleDateFormat("EEEE d MMMM", Locale.getDefault()).format(Date(ts))
     }
 
-    private fun entryRow(e: JSONObject, fmt: SimpleDateFormat): View {
-        val st = styleOf(e.optString("type"))
+    private fun addEntries(holder: LinearLayout, entries: List<JSONObject>, onTap: ((JSONObject) -> Unit)?) {
+        val panel = Ui.panel(this).also { holder.addView(it) }
+        entries.forEachIndexed { i, e ->
+            if (i > 0) panel.addView(insetLine())
+            panel.addView(entryRow(e, onTap))
+        }
+    }
+
+    /** What the entry is called: its note, or its tag. */
+    private fun titleOf(e: JSONObject): String {
+        val tag = Ui.short(e.optString("category"))
+        val note = e.optString("note")
+        return when {
+            note.isNotEmpty() -> note
+            e.optString("type") == "Transfer" -> "$tag bill paid"
+            else -> tag
+        }
+    }
+
+    private fun entryRow(e: JSONObject, onTap: ((JSONObject) -> Unit)?): View {
+        val type = e.optString("type")
+        val cameIn = type == "Income" || type == "Borrowed"
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(68)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = Ui.pressable(this@MainActivity, Ui.SURFACE, 16, Ui.LINE)
+            minimumHeight = dp(60)
+            setPadding(0, dp(9), 0, dp(9))
+            background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
             isClickable = true
-            setOnClickListener { editDialog(e) }
-            setOnLongClickListener { Ui.vibrate(this@MainActivity, 30); confirmDelete(e, null); true }
+            setOnClickListener { if (onTap != null) onTap(e) else editDialog(e) }
+            if (onTap == null) setOnLongClickListener { Ui.vibrate(this@MainActivity, 30); confirmDelete(e, null); true }
         }
-        row.addView(Ui.avatar(this, e.optString("category"), st.fg, st.bg).apply {
-            (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(14)
-        })
-        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val note = e.optString("note")
-        left.addView(Ui.text(this, e.optString("category"), 16f).apply { typeface = Ui.MEDIUM })
-        if (note.isNotEmpty()) left.addView(Ui.text(this, note, 14f, Ui.TEXT).apply { setPadding(0, dp(1), 0, 0) })
-        val meta = mutableListOf(fmt.format(Date(e.optLong("ts"))).substringAfter(", "), e.optString("payment"))
-        st.tag?.let { meta.add(it) }
-        if (Prefs.isAdmin(this) && e.optString("email") != Prefs.email(this)) meta.add(e.optString("user"))
-        left.addView(Ui.text(this, meta.filter { it.isNotEmpty() }.joinToString("  ·  "), 14f, Ui.MUTED).apply { setPadding(0, dp(2), 0, 0) })
-        row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val amt = e.optDouble("amount")
-        val shown = when (st.sign) { 1 -> Ui.money(amt, sign = true); -1 -> Ui.money(-amt); else -> Ui.money(amt) }
-        row.addView(Ui.amount(this, shown, 17f, if (st.sign == -1) Ui.TEXT else st.fg))
-        return row.also {
-            it.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
+        val meta = mutableListOf<String>()
+        if (e.optString("note").isNotEmpty()) meta += Ui.short(e.optString("category"))
+        meta += Ui.short(e.optString("payment"))
+        when (type) {
+            "Transfer" -> meta += "not spending"
+            "Borrowed" -> meta += "owed back"
+            "Savings" -> meta += "put away"
         }
+        if (e.has("email") && e.optString("email") != Prefs.email(this)) meta += e.optString("user").substringBefore(' ')
+        meta += SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(e.optLong("ts")))
+
+        row.addView(Ui.tile(this, if (type == "Transfer") R.drawable.tag_card else Ui.tagIcon(e.optString("category")),
+            Ui.tagColor(e.optString("category"))))
+        val left = column()
+        left.addView(Ui.text(this, titleOf(e), 16f))
+        left.addView(Ui.text(this, meta.filter { it.isNotEmpty() }.joinToString(", "), 14f, Ui.MUTED).apply { setPadding(0, dp(2), 0, 0) })
+        row.addView(left, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(12) })
+        row.addView(Ui.amount(this, Ui.money(e.optDouble("amount"), sign = cameIn), 16f, when {
+            cameIn -> Ui.GREEN
+            type == "Transfer" -> Ui.MUTED
+            else -> Ui.TEXT
+        }).apply { typeface = Ui.MEDIUM })
+        return row
+    }
+
+    /** An entry that hasn't reached the sheet yet can only be taken back. */
+    private fun confirmTakeBack(e: JSONObject) {
+        AlertDialog.Builder(this)
+            .setTitle("Remove this entry?")
+            .setMessage("${titleOf(e)}, ${Ui.money(e.optDouble("amount"))}. It hasn't reached the sheet yet.")
+            .setPositiveButton("Remove") { _, _ -> UploadWorker.undo(this, e.optString("id")) } // the outbox listener redraws
+            .setNegativeButton("Keep", null)
+            .show().also { Ui.dress(it) }
     }
 
     private fun confirmDelete(e: JSONObject, parent: AlertDialog?) {
         AlertDialog.Builder(this)
             .setTitle("Delete this entry?")
-            .setMessage("${e.optString("category")}  ·  ${Ui.money(e.optDouble("amount"))}\nIt will be removed from the sheet. This can't be undone.")
+            .setMessage("${titleOf(e)}, ${Ui.money(e.optDouble("amount"))}. It will be removed from the sheet and can't be brought back.")
             .setPositiveButton("Delete") { _, _ ->
                 launch {
                     Api.call(this@MainActivity, "delete", JSONObject().put("id", e.optString("id")))
                     parent?.dismiss()
                     toast("Deleted")
-                    showTab(1)
+                    showTab(ENTRIES, keepScroll = true)
                 }
             }
             .setNegativeButton("Keep", null)
-            .show()
+            .show().also { Ui.dress(it); it.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(Ui.RED) }
     }
+
+    private fun fieldLabel(t: String) = Ui.text(this, t, 14f, Ui.MUTED).apply { setPadding(0, dp(16), 0, dp(6)) }
 
     private fun editDialog(e: JSONObject) {
         // One list of (section, tag) across all sections; the current tag is kept even if it
@@ -612,33 +834,33 @@ class MainActivity : Activity() {
         if ((section to curCat) !in options) options.add(section to curCat)
         val labels = options.map { (t, c) ->
             when (t) {
-                "Income" -> "$c  (income)"; "Savings" -> "$c  (savings)"; "Fixed" -> "$c  (fixed)"
-                "Transfer" -> "$c  (card bill)"; else -> c
+                "Income" -> "$c (came in)"; "Savings" -> "$c (put away)"
+                "Transfer" -> "$c bill"; else -> c
             }
         }
         val curPay = e.optString("payment")
         val pays = (Prefs.payments(this).filter { it != "Card" } + cards).let { if (curPay.isEmpty() || curPay in it) it else it + curPay }
 
         val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(24), dp(8), dp(24), 0) }
-        form.addView(Ui.label(this, "Amount (₹)").apply { setPadding(0, dp(8), 0, dp(6)) })
+        form.addView(fieldLabel("Amount"))
         val amount = Ui.input(this, "0", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL, 20f).apply {
             val a = e.optDouble("amount")
             setText(if (a % 1.0 == 0.0) a.toLong().toString() else a.toString())
         }
         form.addView(amount)
-        form.addView(Ui.label(this, "Category").apply { setPadding(0, dp(16), 0, dp(6)) })
+        form.addView(fieldLabel("Tag"))
         val cat = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, labels)
             setSelection(options.indexOf(section to curCat).coerceAtLeast(0))
             minimumHeight = dp(50)
         }
         form.addView(cat)
-        form.addView(Ui.label(this, "Note").apply { setPadding(0, dp(16), 0, dp(6)) })
-        val note = Ui.input(this, "Optional, e.g. what was bought", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply {
+        form.addView(fieldLabel("Note"))
+        val note = Ui.input(this, "Optional", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply {
             setText(e.optString("note"))
         }
         form.addView(note)
-        form.addView(Ui.label(this, "Paid with").apply { setPadding(0, dp(16), 0, dp(6)) })
+        form.addView(fieldLabel("Paid with"))
         val pay = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, pays)
             setSelection(pays.indexOf(curPay).coerceAtLeast(0))
@@ -668,7 +890,7 @@ class MainActivity : Activity() {
                         .put("payment", pay.selectedItem as String))
                     dlg.dismiss()
                     toast("Updated")
-                    showTab(1)
+                    showTab(ENTRIES, keepScroll = true)
                 }
             }
             dlg.getButton(AlertDialog.BUTTON_NEUTRAL).apply {
@@ -677,6 +899,7 @@ class MainActivity : Activity() {
             }
         }
         dlg.show()
+        Ui.dress(dlg)
     }
 
     // =========================================================================
@@ -684,71 +907,61 @@ class MainActivity : Activity() {
     // =========================================================================
 
     private fun settingsTab() {
-        // Shake trigger
-        val shake = Ui.card(this, 6)
-        shake.addView(Ui.label(this, "Shake to add"))
-        val sw = Switch(this).apply {
-            text = "Shake the phone to open the add screen"
+        // Shake
+        var panel = Ui.panel(this).also { body.addView(it) }
+        panel.addView(Switch(this).apply {
+            text = "Shake to add"
             textSize = 16f
             setTextColor(Ui.TEXT)
-            minHeight = dp(48)
+            typeface = Ui.REGULAR
+            minHeight = dp(52)
             isChecked = Prefs.shakeEnabled(this@MainActivity)
             setOnCheckedChangeListener { _, on ->
                 Prefs.setShakeEnabled(this@MainActivity, on)
                 if (on) ShakeService.start(this@MainActivity) else ShakeService.stop(this@MainActivity)
             }
-        }
-        shake.addView(sw)
-        shake.addView(Ui.text(this, "Give the phone 3 quick, firm shakes while the screen is on.", 14f, Ui.MUTED).apply {
-            setPadding(0, dp(4), 0, 0)
-        })
-        body.addView(shake)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        panel.addView(Ui.text(this, "Three quick, firm shakes with the screen on.", 14f, Ui.MUTED).apply { setPadding(0, 0, 0, dp(12)) })
 
         // Permissions
-        val perms = Ui.card(this)
-        perms.addView(Ui.label(this, "Permissions"))
-        val overlay = Settings.canDrawOverlays(this)
-        perms.addView(permRow(if (overlay) "Display over other apps" else "Allow display over other apps", "Needed for shake to open the add screen", overlay) {
+        body.addView(Ui.heading(this, "Permissions"))
+        panel = Ui.panel(this).also { body.addView(it) }
+        panel.addView(permRow("Display over other apps", "Lets a shake open the add sheet", Settings.canDrawOverlays(this)) {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         })
         if (Build.VERSION.SDK_INT >= 33) {
-            val notif = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-            perms.addView(permRow(if (notif) "Notifications" else "Allow notifications", "Shows the 'Add now' shortcut", notif) {
-                askNotificationPermission()
-            })
+            panel.addView(Ui.hairline(this))
+            panel.addView(permRow("Notifications", "Add shortcut and the monthly recap",
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) { askNotificationPermission() })
         }
+        panel.addView(Ui.hairline(this))
         val pm = getSystemService(POWER_SERVICE) as PowerManager
-        val exempt = pm.isIgnoringBatteryOptimizations(packageName)
-        perms.addView(permRow(if (exempt) "Battery optimization off" else "Turn off battery optimization", "Keeps shake working in the background", exempt) {
-            if (!exempt) startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).setData(Uri.parse("package:$packageName")))
+        panel.addView(permRow("Run in the background", "Keeps shake working when the app is closed", pm.isIgnoringBatteryOptimizations(packageName)) {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).setData(Uri.parse("package:$packageName")))
         })
-        body.addView(perms)
 
-        if (Prefs.isAdmin(this)) body.addView(familyCard())
+        if (Prefs.isAdmin(this)) familySection()
 
-        // App version + manual update check
-        val about = Ui.card(this)
-        about.addView(Ui.label(this, "App"))
-        val ver = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        ver.addView(Ui.text(this, "Version: build ${Updater.currentBuild(this)}", 16f),
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        ver.addView(Ui.button(this, "Check for updates", primary = false) { Updater.check(this, scope, manual = true) }
-            .apply { textSize = 14f; setPadding(dp(16), 0, dp(16), 0) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)))
-        about.addView(ver)
-        body.addView(about)
+        // Version
+        body.addView(Ui.heading(this, "App"))
+        panel = Ui.panel(this).also { body.addView(it) }
+        panel.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(Ui.text(this@MainActivity, "Build ${Updater.currentBuild(this@MainActivity)}", 16f),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.link(this@MainActivity, "Check for update") { Updater.check(this@MainActivity, scope, manual = true) })
+        })
 
         // Account
-        val acct = Ui.card(this)
-        acct.addView(Ui.label(this, "Account"))
-        acct.addView(Ui.text(this, Prefs.name(this), 18f, bold = true))
-        acct.addView(Ui.text(this, Prefs.email(this) + if (Prefs.isAdmin(this)) "  ·  Admin" else "  ·  Family member", 14f, Ui.MUTED).apply {
-            setPadding(0, dp(2), 0, dp(14))
-        })
-        acct.addView(Ui.button(this, "Sign out", primary = false) {
+        body.addView(Ui.heading(this, "Account"))
+        panel = Ui.panel(this).also { body.addView(it) }
+        panel.addView(Ui.text(this, Prefs.name(this), 16f).apply { setPadding(0, dp(10), 0, 0) })
+        panel.addView(Ui.text(this, Prefs.email(this), 14f, Ui.MUTED).apply { setPadding(0, 0, 0, dp(14)) })
+        panel.addView(Ui.button(this, "Sign out", primary = false) {
             AlertDialog.Builder(this)
                 .setTitle("Sign out?")
-                .setMessage("Entries not uploaded yet stay on this phone and upload after you sign in again.")
+                .setMessage("Entries still waiting stay on this phone and upload after you sign in again.")
                 .setPositiveButton("Sign out") { _, _ ->
                     scope.launch {
                         GoogleAuth.signOut(this@MainActivity)
@@ -757,47 +970,39 @@ class MainActivity : Activity() {
                     }
                 }
                 .setNegativeButton("Cancel", null)
-                .show()
-        })
-        body.addView(acct)
+                .show().also { Ui.dress(it) }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { bottomMargin = dp(10) })
     }
 
-    /** One permission line: status dot, title, hint; tappable when not yet granted. */
-    private fun permRow(title: String, hint: String, done: Boolean, onClick: () -> Unit): View {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(60)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = if (done) Ui.round(this@MainActivity, Ui.GREEN_SOFT, 14, Ui.GREEN_LINE)
-            else Ui.pressable(this@MainActivity, Ui.SURFACE_2, 14, Ui.LINE)
-            if (!done) setOnClickListener { onClick() }
+    /** One permission: what it's for, and "On" or a tap to allow it. */
+    private fun permRow(title: String, hint: String, done: Boolean, onClick: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(60)
+        setPadding(0, dp(8), 0, dp(8))
+        if (!done) {
+            background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
+            setOnClickListener { onClick() }
         }
-        row.addView(Ui.icon(this, if (done) R.drawable.ic_check else R.drawable.ic_info, if (done) Ui.GREEN else Ui.AMBER, 22))
-        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
-        texts.addView(Ui.text(this, title, 16f, bold = true))
-        texts.addView(Ui.text(this, hint, 13f, Ui.MUTED))
-        row.addView(texts, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        if (!done) row.addView(Ui.icon(this, R.drawable.ic_chevron_right, Ui.MUTED, 22))
-        return row.also {
-            it.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
-        }
+        addView(column().apply {
+            addView(Ui.text(this@MainActivity, title, 16f))
+            addView(Ui.text(this@MainActivity, hint, 14f, Ui.MUTED))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(Ui.text(this@MainActivity, if (done) "On" else "Allow", 15f, if (done) Ui.MUTED else Ui.AMBER))
     }
 
-    private fun familyCard(): View {
-        val c = Ui.card(this)
-        c.addView(Ui.label(this, "Family members"))
-        c.addView(Ui.text(this, "Only these Google accounts can sign in. Everyone sees the family totals; members can edit only their own entries.", 14f, Ui.MUTED).apply {
-            setPadding(0, 0, 0, dp(10))
-        })
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        list.addView(Ui.text(this, "Loading…", 15f, Ui.MUTED))
-        c.addView(list)
+    private fun familySection() {
+        body.addView(Ui.heading(this, "Family"))
+        val panel = Ui.panel(this).also { body.addView(it) }
+        panel.addView(Ui.text(this, "Only these Google accounts can sign in.", 14f, Ui.MUTED).apply { setPadding(0, dp(10), 0, 0) })
+        val list = column()
+        list.addView(Ui.text(this, "Loading…", 15f, Ui.MUTED).apply { setPadding(0, dp(12), 0, dp(12)) })
+        panel.addView(list)
 
-        val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(12), 0, 0) }
+        val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, dp(10)) }
         val email = Ui.input(this, "name@gmail.com", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
-        addRow.addView(email, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-        addRow.addView(Ui.button(this, "Add") {
+        addRow.addView(email, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(8) })
+        addRow.addView(Ui.button(this, "Add", primary = false) {
             val v = email.text.toString().trim()
             if (v.isEmpty()) return@button
             launch {
@@ -806,11 +1011,13 @@ class MainActivity : Activity() {
                 fillMembers(list, j)
                 toast("$v can now sign in")
             }
-        }.apply { setPadding(dp(22), 0, dp(22), 0) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(50)))
-        c.addView(addRow)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+        panel.addView(addRow)
 
-        launch { fillMembers(list, Api.call(this@MainActivity, "members")) }
-        return c
+        launch({ msg ->
+            list.removeAllViews()
+            list.addView(Ui.text(this, msg, 15f, Ui.MUTED).apply { setPadding(0, dp(12), 0, dp(12)) })
+        }) { fillMembers(list, Api.call(this@MainActivity, "members")) }
     }
 
     private fun fillMembers(list: LinearLayout, j: JSONObject) {
@@ -826,10 +1033,10 @@ class MainActivity : Activity() {
             }
             row.addView(Ui.text(this, m, 15f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             if (m == admin) {
-                row.addView(Ui.text(this, "Admin", 13f, Ui.ACCENT, bold = true))
+                row.addView(Ui.text(this, "Admin", 14f, Ui.MUTED))
             } else {
-                row.addView(Ui.text(this, "Remove", 14f, Ui.RED, bold = true).apply {
-                    setPadding(dp(12), dp(10), dp(4), dp(10))
+                row.addView(Ui.text(this, "Remove", 14f, Ui.RED).apply {
+                    setPadding(dp(12), dp(14), 0, dp(14))
                     setOnClickListener {
                         AlertDialog.Builder(this@MainActivity)
                             .setTitle("Remove $m?")
@@ -838,7 +1045,7 @@ class MainActivity : Activity() {
                                 launch { fillMembers(list, Api.call(this@MainActivity, "member_remove", JSONObject().put("email", m))) }
                             }
                             .setNegativeButton("Cancel", null)
-                            .show()
+                            .show().also { Ui.dress(it) }
                     }
                 })
             }
@@ -855,4 +1062,10 @@ class MainActivity : Activity() {
     }
 
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
+
+    private companion object {
+        const val MONTH = 0
+        const val ENTRIES = 1
+        const val SETTINGS = 2
+    }
 }

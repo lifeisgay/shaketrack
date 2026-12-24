@@ -3,6 +3,7 @@ package com.example.expensetracker
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Calendar
 
 /** Local settings, the signed-in session and cached category lists. */
 object Prefs {
@@ -18,6 +19,9 @@ object Prefs {
 
     /** The expense tag that asks what was bought. */
     const val THINGS_TAG = "Things bought"
+
+    /** Pays back debt; not spending. */
+    const val REPAY_TAG = "Loan repaid"
 
     private fun list(s: String) = s.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
@@ -47,7 +51,16 @@ object Prefs {
 
     fun clearSession(c: Context) {
         sp(c).edit().remove("token").remove("name").remove("email").remove("admin").apply()
+        cache(c).edit().clear().apply()
     }
+
+    // --- Last replies from the sheet, shown while loading and when offline ---
+    private fun cache(c: Context) = c.getSharedPreferences("cache", Context.MODE_PRIVATE)
+    fun cached(c: Context, key: String): JSONObject? = try {
+        cache(c).getString(key, null)?.let { JSONObject(it) }
+    } catch (_: Exception) { null }
+    fun putCache(c: Context, key: String, j: JSONObject) =
+        cache(c).edit().putString(key, j.put("savedAt", System.currentTimeMillis()).toString()).apply()
 
     // --- Category lists cached from the sheet ---
     fun expenseCategories(c: Context): List<String> = list(sp(c).getString("expense_categories", DEFAULT_EXPENSES) ?: DEFAULT_EXPENSES)
@@ -81,17 +94,50 @@ object Prefs {
     fun lastCard(c: Context): String = sp(c).getString("lastCard", "") ?: ""
     fun setLastCard(c: Context, card: String) = sp(c).edit().putString("lastCard", card).apply()
 
-    /** Most-used tags first (ties keep the sheet's order), so the usual tags are always at the top. */
-    fun byUsage(c: Context, tags: List<String>): List<String> {
+    /** Part of the day: 0 night, 1 morning, 2 midday, 3 evening. */
+    private fun slot(ts: Long): Int =
+        when (Calendar.getInstance().apply { timeInMillis = ts }.get(Calendar.HOUR_OF_DAY)) {
+            in 5..10 -> 1
+            in 11..15 -> 2
+            in 16..21 -> 3
+            else -> 0
+        }
+
+    /**
+     * Tags in the order they're likely to be wanted now: what this phone logs most at this
+     * time of day, then what it logs most overall, then the sheet's order.
+     */
+    fun byUsage(c: Context, tags: List<String>, now: Long = System.currentTimeMillis()): List<String> {
         val s = sp(c)
-        return tags.withIndex()
-            .sortedWith(compareByDescending<IndexedValue<String>> { s.getInt("use:" + it.value, 0) }.thenBy { it.index })
-            .map { it.value }
+        val at = slot(now)
+        return tags.withIndex().sortedWith(
+            compareByDescending<IndexedValue<String>> { s.getInt("use$at:" + it.value, 0) }
+                .thenByDescending { s.getInt("use:" + it.value, 0) }
+                .thenBy { it.index }
+        ).map { it.value }
     }
 
-    fun countUse(c: Context, tag: String) {
+    /** Counts one use of a tag; [by] is -1 when an entry is undone. */
+    fun countUse(c: Context, tag: String, by: Int = 1, ts: Long = System.currentTimeMillis()) {
         val s = sp(c)
-        s.edit().putInt("use:$tag", s.getInt("use:$tag", 0) + 1).apply()
+        val e = s.edit()
+        for (k in listOf("use:$tag", "use${slot(ts)}:$tag")) e.putInt(k, maxOf(0, s.getInt(k, 0) + by))
+        e.apply()
+    }
+
+    /** Learns the time-of-day habits from entries logged before they were counted. Runs once. */
+    fun learnHabits(c: Context, entries: JSONArray) {
+        val s = sp(c)
+        if (s.getBoolean("habitsLearned", false)) return
+        val e = s.edit().putBoolean("habitsLearned", true)
+        val counts = HashMap<String, Int>()
+        for (i in 0 until entries.length()) {
+            val o = entries.getJSONObject(i)
+            if (o.optString("email") != email(c)) continue
+            counts.merge("use${slot(o.optLong("ts"))}:${o.optString("category")}", 1, Int::plus)
+        }
+        counts.forEach { (k, n) -> e.putInt(k, maxOf(n, s.getInt(k, 0))) }
+        e.apply()
     }
 
     // --- Shake trigger ---

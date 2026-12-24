@@ -96,7 +96,7 @@ object Updater {
             .setMessage("Build ${r.build} is ready (you have build $current).\n\n${r.notes.lineSequence().firstOrNull().orEmpty()}")
             .setPositiveButton("Update") { _, _ -> download(activity, scope, r) }
             .setNegativeButton("Later") { _, _ -> prefs(activity).edit().putInt("skipBuild", r.build).apply() }
-            .show()
+            .show().also { Ui.dress(it) }
     }
 
     private fun download(activity: Activity, scope: CoroutineScope, r: Release) {
@@ -110,7 +110,7 @@ object Updater {
                     activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}")))
                 }
                 .setNegativeButton("Cancel", null)
-                .show()
+                .show().also { Ui.dress(it) }
             return
         }
 
@@ -123,7 +123,7 @@ object Updater {
             addView(bar)
             addView(label)
         }
-        val dlg = AlertDialog.Builder(activity).setTitle("Downloading build ${r.build}").setView(box).setCancelable(false).show()
+        val dlg = AlertDialog.Builder(activity).setTitle("Downloading build ${r.build}").setView(box).setCancelable(false).show().also { Ui.dress(it) }
 
         scope.launch {
             val file = withContext(Dispatchers.IO) {

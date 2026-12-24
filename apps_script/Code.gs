@@ -84,6 +84,7 @@ function doPost(e) {
       case "update":        return json(withLock(() => updateEntry(me, d)));
       case "delete":        return json(withLock(() => deleteEntry(me, d)));
       case "summary":       return json(summary(me, d));
+      case "budget_set":    return json(withLock(() => setBudget(me, d)));
       case "members":       return json(listMembers(me));
       case "member_add":    return json(withLock(() => addMember(me, d)));
       case "member_remove": return json(withLock(() => removeMember(me, d)));
@@ -365,10 +366,15 @@ function summary(me, d) {
   const year = Number(d.year) || now.getFullYear();
   const month = d.month !== undefined ? Number(d.month) : now.getMonth(); // 0-11
   const start = new Date(year, month, 1), end = new Date(year, month + 1, 1);
-  const mine = d.scope === "me";
+  const prevStart = new Date(year, month - 1, 1);
+  // Whose entries: the family, me, or one person (a key from `persons`)
+  const who = d.scope === "me" ? me.email : d.scope === "person" ? String(d.person || "") : "";
   const lists = readLists();
 
-  const all = readRows(expensesSheet()).filter(r => !mine || r.email === me.email);
+  const rows = readRows(expensesSheet());
+  const persons = {};
+  rows.forEach(r => { const k = personKey(r); if (k) persons[k] = r.user || k.split("@")[0]; });
+  const all = rows.filter(r => !who || personKey(r) === who);
   const inMonth = r => r.date >= start && r.date < end;
 
   const sum = {}; TYPES.forEach(t => sum[t] = 0);
@@ -378,6 +384,8 @@ function summary(me, d) {
   const cards = {};
   lists.cards.forEach(c => cards[c] = { name: c, spent: 0, paid: 0, due: 0 });
   let owe = 0, count = 0;
+  const days = new Array(new Date(year, month + 1, 0).getDate()).fill(0); // everyday spending per day
+  const prev = { count: 0, income: 0, expense: 0, savings: 0, cats: {} }; // the month before
 
   all.forEach(r => {
     // Running balances (all months up to the end of the selected one)
@@ -387,23 +395,33 @@ function summary(me, d) {
       if ((r.type === "Expense" || r.type === "Fixed") && cards[r.payment]) cards[r.payment].due += r.amount;
       if (r.type === "Transfer" && cards[r.category]) cards[r.category].due -= r.amount;
     }
+    if (r.date >= prevStart && r.date < start) {
+      prev.count++;
+      if (r.type === "Income") prev.income += r.amount;
+      if (r.type === "Savings") prev.savings += r.amount;
+      if (r.type === "Expense" || r.type === "Fixed") {
+        prev.expense += r.amount;
+        prev.cats[r.category] = (prev.cats[r.category] || 0) + r.amount;
+      }
+    }
     if (!inMonth(r)) return;
     count++;
     sum[r.type] += r.amount;
+    if (r.type === "Expense") days[r.date.getDate() - 1] += r.amount;
     const b = bucket[r.type];
     if (b) cats[b][r.category] = (cats[b][r.category] || 0) + r.amount;
     if ((r.type === "Expense" || r.type === "Fixed") && cards[r.payment]) cards[r.payment].spent += r.amount;
     if (r.type === "Transfer" && cards[r.category]) cards[r.category].paid += r.amount;
-    const who = r.user || r.email || "Unknown";
-    people[who] = people[who] || { name: who, income: 0, expense: 0 };
-    if (r.type === "Income") people[who].income += r.amount;
-    if (r.type === "Expense" || r.type === "Fixed") people[who].expense += r.amount;
+    const key = personKey(r) || "Unknown";
+    const p = people[key] = people[key] || { key: key, name: persons[key] || key, income: 0, expense: 0 };
+    if (r.type === "Income") p.income += r.amount;
+    if (r.type === "Expense" || r.type === "Fixed") p.expense += r.amount;
   });
 
   const r2 = v => Math.round(v * 100) / 100;
   const sorted = o => Object.keys(o).map(k => ({ name: k, amount: r2(o[k]) })).sort((a, b) => b.amount - a.amount);
   return {
-    ok: true, year: year, month: month, scope: mine ? "me" : "family", count: count,
+    ok: true, year: year, month: month, scope: who ? d.scope : "family", count: count,
     income: r2(sum.Income),
     expense: r2(sum.Expense + sum.Fixed), // total spending
     everyday: r2(sum.Expense), fixed: r2(sum.Fixed),
@@ -417,8 +435,55 @@ function summary(me, d) {
     fixed_categories: sorted(cats.Fixed),
     savings_categories: sorted(cats.Savings),
     income_categories: sorted(cats.Income),
-    people: Object.keys(people).map(k => people[k]).sort((a, b) => b.expense - a.expense)
+    people: Object.keys(people).map(k => people[k]).sort((a, b) => b.expense - a.expense),
+    persons: Object.keys(persons).map(k => ({ key: k, name: persons[k], me: k === me.email })),
+    days: days.map(r2),
+    budgets: readBudgets(),
+    previous: {
+      count: prev.count, income: r2(prev.income), expense: r2(prev.expense), savings: r2(prev.savings),
+      categories: sorted(prev.cats)
+    }
   };
+}
+
+/** Identifies who logged a row: the email, or the name on rows typed into the sheet by hand. */
+function personKey(r) {
+  return r.email || r.user;
+}
+
+// ----------------------------------------------------------------------------
+// Monthly limits per tag (Budgets tab: Tag | Monthly limit; editable in the sheet too)
+// ----------------------------------------------------------------------------
+function readBudgets() {
+  const sh = book().getSheetByName("Budgets");
+  if (!sh) return [];
+  return sh.getRange("A2:B").getValues()
+    .map(r => ({ name: String(r[0]).trim(), limit: Number(r[1]) || 0 }))
+    .filter(b => b.name && b.limit > 0);
+}
+
+/** Sets the family's monthly limit for a spending tag; 0 removes it. */
+function setBudget(me, d) {
+  requireAdmin(me);
+  const name = String(d.category || "").trim();
+  const limit = Math.max(0, Number(d.limit) || 0);
+  const lists = readLists();
+  const known = lists.expense_categories.concat(lists.fixed_categories, readBudgets().map(b => b.name));
+  if (known.indexOf(name) < 0) throw new ApiError("That tag isn't in the Lists tab");
+
+  const ss = book();
+  let sh = ss.getSheetByName("Budgets");
+  if (!sh) {
+    sh = ss.insertSheet("Budgets");
+    sh.getRange("A1:B1").setValues([["Tag", "Monthly limit"]]).setFontWeight("bold").setBackground("#E2E8F0");
+    sh.setColumnWidth(1, 220);
+    sh.setColumnWidth(2, 140);
+  }
+  const left = readBudgets().filter(b => b.name !== name);
+  if (limit > 0) left.push({ name: name, limit: limit });
+  sh.getRange("A2:B").clearContent();
+  if (left.length) sh.getRange(2, 1, left.length, 2).setValues(left.map(b => [b.name, b.limit]));
+  return { ok: true, budgets: left };
 }
 
 // ----------------------------------------------------------------------------
