@@ -11,7 +11,7 @@ object Prefs {
 
     // Defaults until the sheet's Lists tab has been fetched (see Code.gs for the same lists)
     private const val DEFAULT_EXPENSES = "Food,Fuel,Transport,Tea & snacks,Miscellaneous,Things bought"
-    private const val DEFAULT_INCOMES = "Salary,Passive income,Borrowed"
+    private const val DEFAULT_INCOMES = "Income,Passive income,Borrowed"
     private const val DEFAULT_SAVINGS = "Gold,Mutual funds / Investments,Bank / Cash savings"
     private const val DEFAULT_FIXED = "Rent – Bangalore,Rent V&B,Grocery,Electricity (EB) bill,Gas,Medicine,Maid salary,Mobile recharge,Loan repaid"
     private const val DEFAULT_CARDS = "ICICI card,Jupiter card,OneCard,Amazon Pay Later"
@@ -20,11 +20,17 @@ object Prefs {
     /** The expense tag that asks what was bought. */
     const val THINGS_TAG = "Things bought"
 
+    /** Money earned; asks what it is (salary, bonus...). */
+    const val INCOME_TAG = "Income"
+
     /** Money in that's owed back; asks who it came from. */
     const val BORROW_TAG = "Borrowed"
 
     /** Pays back debt; not spending. */
     const val REPAY_TAG = "Loan repaid"
+
+    /** Money moved to another family member, whose email is the note; not spending. */
+    const val SENT_TAG = "Sent to family"
 
     private fun list(s: String) = s.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
@@ -53,7 +59,7 @@ object Prefs {
     }
 
     fun clearSession(c: Context) {
-        sp(c).edit().remove("token").remove("name").remove("email").remove("admin").apply()
+        sp(c).edit().remove("token").remove("name").remove("email").remove("admin").remove("family").apply()
         cache(c).edit().clear().apply()
     }
 
@@ -88,17 +94,31 @@ object Prefs {
         join("savings_categories")?.let { e.putString("savings_categories", it) }
         join("fixed_categories")?.let { e.putString("fixed_categories", it) }
         join("cards")?.let { e.putString("cards", it) }
+        j.optJSONArray("family")?.let { e.putString("family", it.toString()) }
         e.apply()
         saveDebts(c, j)
     }
+
+    // --- Who money can be sent to ---
+    /** Everyone in the family as (email, name). */
+    fun family(c: Context): List<Pair<String, String>> {
+        val a = try { JSONArray(sp(c).getString("family", "[]")) } catch (_: Exception) { JSONArray() }
+        return (0 until a.length()).map { a.getJSONObject(it) }.map { it.optString("key") to it.optString("short") }
+    }
+
+    fun familyName(c: Context, email: String): String =
+        family(c).firstOrNull { it.first == email }?.second ?: email.substringBefore('@')
 
     // --- Who the family owes ---
     fun saveDebts(c: Context, j: JSONObject) {
         j.optJSONArray("debts")?.let { sp(c).edit().putString("debts", it.toString()).commit() }
     }
 
-    /** What's left to repay, per person ("" = no name was given), counting entries still waiting on this phone. */
-    fun owed(c: Context): List<Pair<String, Double>> {
+    /** What's left to repay, per person ("" = no name was given). */
+    fun owed(c: Context): List<Pair<String, Double>> = lenders(c).filter { it.second > 0.005 }
+
+    /** Everyone money was ever borrowed from and what's left, 0 once repaid, counting entries still waiting on this phone. */
+    fun lenders(c: Context): List<Pair<String, Double>> {
         val left = LinkedHashMap<String, Pair<String, Double>>()
         fun add(name: String, amount: Double) {
             val key = name.trim().lowercase()
@@ -113,7 +133,7 @@ object Prefs {
                 it.optString("category").equals(REPAY_TAG, ignoreCase = true) -> add(it.optString("note"), -it.optDouble("amount"))
             }
         }
-        return left.values.filter { it.second > 0.005 }.sortedByDescending { it.second }
+        return left.values.map { it.first to maxOf(0.0, it.second) }.sortedByDescending { it.second }
     }
 
     // --- Quick entry ---

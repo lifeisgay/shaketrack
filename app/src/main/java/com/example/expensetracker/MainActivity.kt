@@ -47,6 +47,9 @@ class MainActivity : Activity() {
     private val month: Calendar = Calendar.getInstance().apply { set(Calendar.DAY_OF_MONTH, 1) }
     /** Whose month: null = the family, "me", or a person's key from the sheet. */
     private var person: String? = null
+
+    /** Whether the Debt list is open; it stays as it was when the month reloads. */
+    private var debtOpen = false
     private var signInMessage: String? = null
     private var firstResume = true
     private var stripShown: String? = null
@@ -469,8 +472,18 @@ class MainActivity : Activity() {
                 .map { it.optString("name") to it.optDouble("amount") }
         } ?: byTag
         holder.addView(monthPanel(j.optDouble("income", 0.0), j.optDouble("expense", 0.0) - onCards, j.optDouble("savings", 0.0),
-            j.optDouble("card_paid", 0.0), onCards, cashTags))
+            j.optDouble("card_paid", 0.0), onCards, cashTags, j.optDouble("sent", 0.0), j.optDouble("received", 0.0),
+            j.optDouble("borrowed_in", 0.0), j.optDouble("repaid_out", 0.0),
+            j.optJSONArray("earnings")?.takeIf { it.length() > 0 }?.let { { earnedDialog(j) } }))
         cardPanel(holder, cards)
+
+        val moves = j.optJSONArray("moves") ?: JSONArray()
+        if (moves.length() > 0) rows(holder, "Between family", (0 until moves.length()).map { moves.getJSONObject(it) }.flatMap {
+            val name = it.optString("name")
+            listOf("Sent to $name" to it.optDouble("sent"), "Received from $name" to it.optDouble("received"))
+                .filter { (_, v) -> v > 0 }
+                .map { (label, v) -> Line(label, v, R.drawable.tag_person, Ui.byName(name)) }
+        })
 
         val waiting = Outbox.all(this).size
         if (waiting > 0) holder.addView(Ui.text(this,
@@ -538,11 +551,31 @@ class MainActivity : Activity() {
         if (j.optInt("count") == 0) holder.addView(Ui.text(this, "No entries this month.", 16f, Ui.MUTED).apply { setPadding(dp(4), dp(24), 0, 0) })
     }
 
-    /** Everyone money was borrowed from, and what's left to repay. Someone fully repaid is struck through. */
+    /** A closed Debt row; tapping it lists everyone money was borrowed from. Someone fully repaid is struck through. */
     private fun debtPanel(holder: LinearLayout, owe: Double, debts: List<JSONObject>) {
         if (debts.isEmpty()) return
-        holder.addView(Ui.heading(this, "Debt"))
-        val panel = Ui.panel(this).also { holder.addView(it) }
+        holder.addView(Ui.space(this, 12))
+        val outer = Ui.panel(this).also { holder.addView(it) }
+        val panel = column()
+        val arrow = Ui.icon(this, R.drawable.ic_chevron_right, Ui.MUTED, 20)
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            isClickable = true
+            background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
+            addView(Ui.text(this@MainActivity, "Debt", 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(arrow)
+        }
+        fun show() {
+            panel.visibility = if (debtOpen) View.VISIBLE else View.GONE
+            arrow.rotation = if (debtOpen) 90f else 0f
+            head.contentDescription = if (debtOpen) "Debt, tap to close" else "Debt, tap to open"
+        }
+        head.setOnClickListener { debtOpen = !debtOpen; show() }
+        show()
+        outer.addView(head)
+        outer.addView(panel)
         debts.forEach { d ->
             val left = d.optDouble("left")
             val borrowed = d.optDouble("borrowed")
@@ -567,18 +600,21 @@ class MainActivity : Activity() {
             })
             panel.addView(insetLine())
         }
-        panel.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(48)
-            addView(Ui.text(this@MainActivity, "Left to repay", 15f, Ui.MUTED), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(Ui.amount(this@MainActivity, Ui.money(owe), 16f).apply { typeface = Ui.MEDIUM })
-        })
+        panel.addView(totalRow("Left to repay", owe))
+    }
+
+    /** The last line of a list: what it adds up to. */
+    private fun totalRow(label: String, value: Double) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(48)
+        addView(Ui.text(this@MainActivity, label, 15f, Ui.MUTED), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(Ui.amount(this@MainActivity, Ui.money(value), 16f).apply { typeface = Ui.MEDIUM })
     }
 
     private fun strike(t: TextView) { t.paintFlags = t.paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG }
 
-    /** Each card: what was spent on it this month, and what's still to pay on it. */
+    /** Each card: what was spent on it this month, and what's still to pay on it. Tapping one lists what was bought. */
     private fun cardPanel(holder: LinearLayout, cards: List<JSONObject>) {
         val used = cards.filter { it.optDouble("spent") > 0 || it.optDouble("due") > 0.005 }
         if (used.isEmpty()) return
@@ -597,39 +633,58 @@ class MainActivity : Activity() {
                         if (due > 0.005) Ui.AMBER else Ui.MUTED).apply { setPadding(0, dp(2), 0, 0) })
                 }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 addView(Ui.amount(this@MainActivity, Ui.money(card.optDouble("spent")), 16f).apply { typeface = Ui.MEDIUM })
+                val items = card.optJSONArray("items")
+                if (items != null && items.length() > 0) {
+                    addView(Ui.icon(this@MainActivity, R.drawable.ic_chevron_right, Ui.MUTED, 18))
+                    isClickable = true
+                    background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
+                    setOnClickListener { cardDialog(card, items) }
+                } else addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(18), 1)) // amounts stay in line
             })
             panel.addView(insetLine())
         }
-        panel.addView(Ui.text(this, "Comes off your balance when you pay the bill.", 14f, Ui.MUTED).apply { setPadding(0, dp(12), 0, dp(10)) })
+        panel.addView(totalRow("Spent this month", used.sumOf { it.optDouble("spent") }))
+        panel.addView(totalRow("Left to pay", used.sumOf { maxOf(0.0, it.optDouble("due")) }))
+        panel.addView(Ui.text(this, "Comes off your balance when you pay the bill.", 14f, Ui.MUTED).apply { setPadding(0, dp(2), 0, dp(10)) })
     }
 
     /**
      * What's left, over one strip that is the whole month's income: a piece for each tag it was
      * spent on, pieces for card bills and what was put away, and the empty end is what's left.
      * [spent] and [byTag] leave out card purchases ([onCards]); [bills] is card bills paid.
+     * [sent] and [received] is money between family members, for one person's month.
+     * [borrowed] and [repaid] leave out loans from before they counted in what's left.
+     * [onEarned] opens what was earned, when there's anything to list.
      */
-    private fun monthPanel(income: Double, spent: Double, saved: Double, bills: Double, onCards: Double, byTag: List<Pair<String, Double>>): View {
-        val left = income - spent - saved - bills
+    private fun monthPanel(income: Double, spent: Double, saved: Double, bills: Double, onCards: Double, byTag: List<Pair<String, Double>>,
+                           sent: Double, received: Double, borrowed: Double, repaid: Double,
+                           onEarned: (() -> Unit)?): View {
+        val cameIn = income + received + borrowed
+        val left = cameIn - spent - saved - bills - sent - repaid
         val panel = Ui.panel(this, padDp = 20).apply {
             setPadding(paddingLeft, dp(18), paddingRight, dp(18))
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
         }
         // Someone who only logs spending has nothing to be over: lead with what they spent
-        val spender = person != null && income == 0.0 && spent + onCards > 0
-        panel.addView(Ui.text(this, if (spender) "Spent" else if (left >= 0) "Left" else "Overspent", 15f, Ui.MUTED))
+        val spender = person != null && cameIn + sent + repaid == 0.0 && spent + onCards > 0
+        // Below zero only because of what was sent on or repaid isn't overspending
+        val below = if (left + sent + repaid >= 0) "Short" else "Overspent"
+        panel.addView(Ui.text(this, if (spender) "Spent" else if (left >= 0) "Left" else below, 15f, Ui.MUTED))
         panel.addView(Ui.amount(this, Ui.money(if (spender) spent else left), 44f, if (spender || left >= 0) Ui.TEXT else Ui.RED).apply { typeface = Ui.BOLD; letterSpacing = -0.025f })
 
-        val whole = maxOf(income, spent + saved + bills)
+        val whole = maxOf(cameIn, spent + saved + bills + sent + repaid)
         if (whole > 0) {
             class Piece(val v: Double, val color: Int, val icon: Int?)
             val pieces = byTag.take(5).mapTo(mutableListOf()) { (t, v) -> Piece(v, Ui.tagColor(t), Ui.tagIcon(t)) }
             byTag.drop(5).sumOf { it.second }.let { if (it > 0) pieces += Piece(it, Ui.NOTE_500, null) }
             if (bills > 0) pieces += Piece(bills, Ui.NOTE_500, R.drawable.tag_card)
             if (saved > 0) pieces += Piece(saved, Ui.GOLD, R.drawable.tag_gold)
+            if (sent > 0) pieces += Piece(sent, Ui.byName("Sent"), R.drawable.tag_person)
+            if (repaid > 0) pieces += Piece(repaid, Ui.NOTE_500, R.drawable.tag_repay)
             if (left > 0) pieces += Piece(left, Ui.RAISED, null)
             val strip = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                contentDescription = "Spent ${Ui.money(spent)}, card bills ${Ui.money(bills)}, saved ${Ui.money(saved)}, of ${Ui.money(income)} earned"
+                contentDescription = "Spent ${Ui.money(spent)}, card bills ${Ui.money(bills)}, saved ${Ui.money(saved)}, sent ${Ui.money(sent)}, repaid ${Ui.money(repaid)}, of ${Ui.money(cameIn)} in"
                 pieces.forEachIndexed { i, p ->
                     addView(FrameLayout(this@MainActivity).apply {
                         background = Ui.round(this@MainActivity, p.color, 7)
@@ -652,20 +707,89 @@ class MainActivity : Activity() {
         }
 
         val figures = listOf("Earned" to income, "Spent" to spent, "Saved" to saved) +
-            (if (bills > 0) listOf("Card bills" to bills) else emptyList())
-        figures.chunked(if (figures.size == 4) 2 else 3).forEachIndexed { row, part ->
+            (if (bills > 0) listOf("Card bills" to bills) else emptyList()) +
+            (if (borrowed > 0) listOf("Borrowed" to borrowed) else emptyList()) +
+            (if (repaid > 0) listOf("Repaid" to repaid) else emptyList()) +
+            (if (received > 0) listOf("Received" to received) else emptyList()) +
+            (if (sent > 0) listOf("Sent" to sent) else emptyList())
+        val across = if (figures.size == 4) 2 else 3
+        figures.chunked(across).forEachIndexed { row, part ->
             panel.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 if (row > 0) setPadding(0, dp(12), 0, 0)
                 part.forEach { (label, v) ->
                     addView(column().apply {
-                        addView(Ui.text(this@MainActivity, label, 14f, Ui.MUTED))
+                        val opens = if (label == "Earned") onEarned else null
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            addView(Ui.text(this@MainActivity, label, 14f, if (opens != null) Ui.ACCENT else Ui.MUTED))
+                            if (opens != null) addView(Ui.icon(this@MainActivity, R.drawable.ic_chevron_right, Ui.ACCENT, 16))
+                        })
+                        if (opens != null) {
+                            isClickable = true
+                            minimumHeight = dp(48)
+                            background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
+                            contentDescription = "Earned ${Ui.money(v)}, tap to see where it came from"
+                            setOnClickListener { opens() }
+                        }
                         addView(Ui.amount(this@MainActivity, Ui.money(v), 17f).apply { typeface = Ui.MEDIUM; setPadding(0, dp(2), 0, 0) })
                     }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                 }
+                // A short last row keeps the columns above it
+                repeat(across - part.size) { addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f)) }
             })
         }
         return panel
+    }
+
+    /** Every income entry behind "Earned", then money that came in without being earned. */
+    private fun earnedDialog(j: JSONObject) {
+        val a = j.optJSONArray("earnings") ?: return
+        detailDialog("Earned", a, "Total earned", j.optDouble("income", 0.0)) { line ->
+            val borrowed = j.optDouble("borrowed_in", 0.0)
+            val received = j.optDouble("received", 0.0)
+            if (borrowed > 0) line("Borrowed", "To be repaid, not earned", borrowed)
+            if (received > 0) line("Received from family", "Not earned", received)
+        }
+    }
+
+    /** What was bought with a card this month. */
+    private fun cardDialog(card: JSONObject, items: JSONArray) =
+        detailDialog(Ui.short(card.optString("name")), items, "Spent", card.optDouble("spent"), showPayment = false) {}
+
+    /** A month's entries behind one figure, newest first, and what they add up to. [more] adds lines under the total. */
+    private fun detailDialog(title: String, items: JSONArray, totalLabel: String, total: Double, showPayment: Boolean = true,
+                             more: (line: (String, String, Double) -> Unit) -> Unit) {
+        val list = column().apply { setPadding(dp(24), dp(8), dp(24), 0) }
+        fun line(name: String, detail: String, value: Double) = list.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(58)
+            addView(column().apply {
+                addView(Ui.text(this@MainActivity, name, 16f))
+                addView(Ui.text(this@MainActivity, detail, 14f, Ui.MUTED).apply { setPadding(0, dp(2), 0, 0) })
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(12) })
+            addView(Ui.amount(this@MainActivity, Ui.money(value), 16f).apply { typeface = Ui.MEDIUM })
+        })
+        for (i in 0 until items.length()) items.getJSONObject(i).let { e ->
+            val name = e.optString("name")
+            val tag = e.optString("category")
+            val detail = listOfNotNull(
+                Ui.short(tag).takeIf { name != tag }, // under a note, the tag it was filed with
+                e.optString("short").takeIf { person == null },
+                e.optString("payment").takeIf { showPayment },
+                SimpleDateFormat("d MMMM", Locale.getDefault()).format(Date(e.optLong("ts"))))
+            line(Ui.short(name), detail.filter { it.isNotEmpty() }.joinToString(", "), e.optDouble("amount"))
+            list.addView(Ui.hairline(this))
+        }
+        list.addView(totalRow(totalLabel, total))
+        more(::line)
+        AlertDialog.Builder(this)
+            .setTitle("$title in ${SimpleDateFormat("MMMM", Locale.getDefault()).format(month.time)}")
+            .setView(ScrollView(this).apply { addView(list) })
+            .setPositiveButton("Close", null)
+            .show().also { Ui.dress(it) }
     }
 
     /** Everyday spending for each day of the month. Rent and bills are left out: they'd flatten the rest. */
@@ -828,10 +952,12 @@ class MainActivity : Activity() {
     // Entries: tap = edit, hold = select
     // =========================================================================
 
+    private var entriesSince = 0L // how far back "Load more" has gone; 0 = just the newest
+
     private fun entriesTab() {
         val holder = column()
         body.addView(holder)
-        load("entries", "recent", JSONObject(), ENTRIES, holder) { j -> fillEntries(holder, j) }
+        load("entries", "recent", JSONObject().put("since", entriesSince), ENTRIES, holder) { j -> fillEntries(holder, j) }
     }
 
     private fun fillEntries(holder: LinearLayout, j: JSONObject) {
@@ -873,6 +999,34 @@ class MainActivity : Activity() {
                 })
                 addEntries(holder, entries, null)
             }
+            val older = j.optLong("more")
+            if (older > 0) {
+                val button = Ui.button(this, "Load more", primary = false) {}
+                button.setOnClickListener { loadOlder(older, button) }
+                holder.addView(button, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { topMargin = dp(16) })
+            }
+    }
+
+    /** Adds the rest of the month the next older entry is in. */
+    private fun loadOlder(older: Long, button: TextView) {
+        val since = Calendar.getInstance().apply {
+            timeInMillis = older
+            set(Calendar.DAY_OF_MONTH, 1)
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        button.isEnabled = false
+        button.text = "Loading"
+        launch({ msg ->
+            button.isEnabled = true
+            button.text = "Load more"
+            toast(msg)
+        }) {
+            val j = Api.call(this@MainActivity, "recent", JSONObject().put("since", since))
+            entriesSince = since
+            Prefs.putCache(this@MainActivity, "entries", j)
+            if (tab == ENTRIES) redrawEntries()
+        }
     }
 
     /** Starts selecting if needed, and adds or removes one entry. */
@@ -925,6 +1079,7 @@ class MainActivity : Activity() {
                 launch {
                     Api.call(this@MainActivity, "delete_many", JSONObject().put("ids", JSONArray(entries.map { it.optString("id") })))
                     picked = null
+                    Api.refreshLists(this@MainActivity)
                     toast("${entries.size} deleted")
                     showTab(ENTRIES, keepScroll = true)
                 }
@@ -957,6 +1112,8 @@ class MainActivity : Activity() {
         val tag = Ui.short(e.optString("category"))
         val note = e.optString("note")
         return when {
+            gotSent(e) -> "Received from ${e.optString("short")}"
+            e.optString("type") == "Sent" -> "Sent to ${e.optString("to").ifEmpty { Prefs.familyName(this, note) }}"
             note.isNotEmpty() && e.optString("type") == "Borrowed" -> "Borrowed from $note"
             note.isNotEmpty() && e.optString("type") == "Repayment" -> "Repaid $note"
             note.isNotEmpty() -> note
@@ -965,9 +1122,19 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Money another family member sent to me. */
+    private fun gotSent(e: JSONObject) =
+        e.optString("type") == "Sent" && e.has("email") && e.optString("note").equals(Prefs.email(this), ignoreCase = true)
+
+    /** Runs [then] for an entry this person may change; otherwise says who can. */
+    private fun ifMine(e: JSONObject, then: () -> Unit) {
+        if (Prefs.isAdmin(this) || e.optString("email") == Prefs.email(this)) then()
+        else toast("Only ${e.optString("short")} or the admin can change this")
+    }
+
     private fun entryRow(e: JSONObject, onTap: ((JSONObject) -> Unit)?): View {
         val type = e.optString("type")
-        val cameIn = type == "Income" || type == "Borrowed"
+        val cameIn = type == "Income" || type == "Borrowed" || gotSent(e)
         val id = e.optString("id")
         val chosen = onTap == null && picked?.contains(id) == true
         // Borrowed money that has all been given back
@@ -979,22 +1146,25 @@ class MainActivity : Activity() {
             setPadding(0, dp(9), 0, dp(9))
             background = Ui.pressable(this@MainActivity, 0, Ui.RADIUS)
             isClickable = true
-            setOnClickListener { if (onTap != null) onTap(e) else if (picked != null) pick(id) else editDialog(e) }
-            if (onTap == null) setOnLongClickListener { Ui.vibrate(this@MainActivity, 30); pick(id); true }
+            setOnClickListener { if (onTap != null) onTap(e) else ifMine(e) { if (picked != null) pick(id) else editDialog(e) } }
+            if (onTap == null) setOnLongClickListener { ifMine(e) { Ui.vibrate(this@MainActivity, 30); pick(id) }; true }
             isSelected = chosen
         }
         val meta = mutableListOf<String>()
-        if (e.optString("note").isNotEmpty() && type !in listOf("Borrowed", "Repayment")) meta += Ui.short(e.optString("category"))
+        if (e.optString("note").isNotEmpty() && type !in listOf("Borrowed", "Repayment", "Sent")) meta += Ui.short(e.optString("category"))
         meta += Ui.short(e.optString("payment"))
         when (type) {
             "Transfer" -> meta += "not spending"
+            "Sent" -> if (!gotSent(e)) meta += "not spending"
             "Borrowed" -> meta += if (settled) "fully repaid" else if (e.has("left")) "${Ui.money(e.optDouble("left"))} left to repay" else "owed back"
             "Savings" -> meta += "put away"
         }
-        if (e.has("email") && e.optString("email") != Prefs.email(this)) meta += e.optString("short").ifEmpty { e.optString("user").substringBefore(' ') }
+        if (e.has("email") && e.optString("email") != Prefs.email(this) && !gotSent(e)) meta += e.optString("short").ifEmpty { e.optString("user").substringBefore(' ') }
         meta += SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(e.optLong("ts")))
 
         if (chosen) row.addView(Ui.tile(this, R.drawable.ic_check, Ui.ACCENT))
+        else if (type == "Sent") row.addView(Ui.tile(this, R.drawable.tag_person,
+            Ui.byName(if (gotSent(e)) e.optString("short") else e.optString("to").ifEmpty { Prefs.familyName(this, e.optString("note")) })))
         else row.addView(Ui.tile(this, if (type == "Transfer") R.drawable.tag_card else Ui.tagIcon(e.optString("category")),
             Ui.tagColor(e.optString("category"))))
         val left = column()
@@ -1004,7 +1174,7 @@ class MainActivity : Activity() {
         row.addView(Ui.amount(this, Ui.money(e.optDouble("amount"), sign = cameIn), 16f, when {
             settled -> Ui.MUTED
             cameIn -> Ui.GREEN
-            type == "Transfer" -> Ui.MUTED
+            type == "Transfer" || type == "Sent" -> Ui.MUTED
             else -> Ui.TEXT
         }).apply { typeface = Ui.MEDIUM; if (settled) strike(this) })
         return row
@@ -1029,6 +1199,7 @@ class MainActivity : Activity() {
                     Api.call(this@MainActivity, "delete", JSONObject().put("id", e.optString("id")))
                     parent?.dismiss()
                     picked = null
+                    Api.refreshLists(this@MainActivity)
                     toast("Deleted")
                     showTab(ENTRIES, keepScroll = true)
                 }
@@ -1042,8 +1213,9 @@ class MainActivity : Activity() {
     private fun editDialog(e: JSONObject) {
         // One list of (section, tag) across all sections; the current tag is kept even if it
         // was removed from the Lists tab. The server re-derives Borrowed / Repayment from the tag.
-        val curCat = e.optString("category")
+        // For money sent to family the "tag" is the email it went to.
         val curType = e.optString("type").ifEmpty { "Expense" }
+        val curCat = e.optString(if (curType == "Sent") "note" else "category")
         val section = when (curType) { "Borrowed" -> "Income"; "Repayment" -> "Fixed"; else -> curType }
         val cards = Prefs.cards(this)
         val options = mutableListOf<Pair<String, String>>()
@@ -1052,11 +1224,12 @@ class MainActivity : Activity() {
         Prefs.savingsCategories(this).forEach { options.add("Savings" to it) }
         Prefs.fixedCategories(this).filter { it !in cards }.forEach { options.add("Fixed" to it) }
         cards.forEach { options.add("Transfer" to it) }
+        Prefs.family(this).filter { it.first != e.optString("email") }.forEach { options.add("Sent" to it.first) }
         if ((section to curCat) !in options) options.add(section to curCat)
         val labels = options.map { (t, c) ->
             when (t) {
                 "Income" -> "$c (came in)"; "Savings" -> "$c (put away)"
-                "Transfer" -> "$c bill"; else -> c
+                "Transfer" -> "$c bill"; "Sent" -> "Sent to ${Prefs.familyName(this, c)}"; else -> c
             }
         }
         val curPay = e.optString("payment")
@@ -1078,16 +1251,19 @@ class MainActivity : Activity() {
         form.addView(cat)
         val noteLabel = fieldLabel("Note")
         form.addView(noteLabel)
+        val note = Ui.input(this, "Optional", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply {
+            if (curType != "Sent") setText(e.optString("note"))
+        }
+        form.addView(note)
         cat.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                val sent = options[pos].first == "Sent" // the note is who it went to
+                noteLabel.visibility = if (sent) View.GONE else View.VISIBLE
+                note.visibility = noteLabel.visibility
                 noteLabel.text = when (options[pos].second) { Prefs.BORROW_TAG -> "Borrowed from"; Prefs.REPAY_TAG -> "Repaid to"; else -> "Note" }
             }
             override fun onNothingSelected(p: AdapterView<*>?) {}
         }
-        val note = Ui.input(this, "Optional", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES).apply {
-            setText(e.optString("note"))
-        }
-        form.addView(note)
         form.addView(fieldLabel("Paid with"))
         val pay = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, pays)
@@ -1113,11 +1289,12 @@ class MainActivity : Activity() {
                         .put("id", e.optString("id"))
                         .put("amount", value)
                         .put("type", newType)
-                        .put("category", category)
-                        .put("note", note.text.toString().trim())
+                        .put("category", if (newType == "Sent") Prefs.SENT_TAG else category)
+                        .put("note", if (newType == "Sent") category else note.text.toString().trim())
                         .put("payment", pay.selectedItem as String))
                     dlg.dismiss()
                     picked = null
+                    Api.refreshLists(this@MainActivity) // who is still owed may have changed
                     toast("Updated")
                     showTab(ENTRIES, keepScroll = true)
                 }
@@ -1345,6 +1522,6 @@ class MainActivity : Activity() {
         const val MONTH = 0
         const val ENTRIES = 1
         const val SETTINGS = 2
-        const val WATCH_MS = 8000L
+        const val WATCH_MS = 4000L
     }
 }

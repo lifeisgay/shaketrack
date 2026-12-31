@@ -161,7 +161,7 @@ object Ui {
             has("bought", "shopping", "cloth") -> R.drawable.tag_bag
             has("misc") -> R.drawable.tag_misc
             has("salary") && has("maid") || has("maid", "cook", "helper") -> R.drawable.tag_person
-            has("salary", "bonus") -> R.drawable.tag_salary
+            has("salary", "bonus") || t == "income" -> R.drawable.tag_salary
             has("borrow") -> R.drawable.tag_borrow
             has("repaid", "loan", "emi") -> R.drawable.tag_repay
             has("passive", "mutual", "invest", "stock", "sip") -> R.drawable.tag_trend

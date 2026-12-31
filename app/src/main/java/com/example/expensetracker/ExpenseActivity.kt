@@ -22,7 +22,8 @@ import android.widget.*
  *
  *  Payment: GPay, Cash, Card (Card reveals the user's cards; the specific card is stored)
  *  Spent on: everyday tags, the ones usual for this time of day first ("Things bought" asks what)
- *  Came in ("Borrowed" asks who from), Put away
+ *  Came in ("Income" asks what it is, "Borrowed" lists who you borrowed from before), Put away
+ *  Send to family: one tap on a name moves the money to them
  *  Rent, bills, card bills: one row that opens the rarely used tags ("Loan repaid" asks who to)
  */
 class ExpenseActivity : Activity() {
@@ -146,6 +147,12 @@ class ExpenseActivity : Activity() {
             sheet.addView(tagGrid(savTags, "Savings"))
         }
 
+        val others = Prefs.family(this).map { it.first }.filter { it != Prefs.email(this) }
+        if (others.isNotEmpty()) {
+            sheet.addView(section("Send to family"))
+            sheet.addView(tagGrid(others, "Sent"))
+        }
+
         fixedPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         fixedPanel.addView(tagGrid(Prefs.fixedCategories(this).filter { it !in cardSet }, "Fixed"))
         if (cards.isNotEmpty()) {
@@ -222,7 +229,7 @@ class ExpenseActivity : Activity() {
         }
     }
 
-    /** One-tap tags. [type]: Expense, Income, Savings, Fixed or Transfer (card bill). */
+    /** One-tap tags. [type]: Expense, Income, Savings, Fixed, Transfer (card bill) or Sent (the tags are family emails). */
     private fun tagGrid(tags: List<String>, type: String): GridLayout {
         val grid = GridLayout(this).apply { columnCount = 3 }
         val gap = dp(4)
@@ -236,16 +243,25 @@ class ExpenseActivity : Activity() {
                 isClickable = true
                 setOnClickListener {
                     when {
+                        type == "Sent" -> save(type, Prefs.SENT_TAG, tag)
                         type == "Expense" && tag.equals(Prefs.THINGS_TAG, ignoreCase = true) ->
                             ask("What did you buy?", "Phone charger", "") { save(type, tag, it) }
+                        type == "Income" && tag.equals(Prefs.INCOME_TAG, ignoreCase = true) ->
+                            ask("What is this income?", "Salary, bonus, rent", "") { save(type, tag, it) }
                         tag.equals(Prefs.BORROW_TAG, ignoreCase = true) ->
-                            ask("Who did you borrow from?", "Name", "Enter their name") { save(type, tag, it) }
+                            askWhoLent { save(type, tag, it) }
                         tag.equals(Prefs.REPAY_TAG, ignoreCase = true) -> askWhoWasRepaid { save(type, tag, it) }
                         else -> save(type, tag, "")
                     }
                 }
-                addView(Ui.icon(this@ExpenseActivity, if (type == "Transfer") R.drawable.tag_card else Ui.tagIcon(tag), Ui.tagColor(tag), 24))
-                addView(Ui.text(this@ExpenseActivity, Ui.short(tag), 14f).apply {
+                val name = if (type == "Sent") Prefs.familyName(this@ExpenseActivity, tag) else Ui.short(tag)
+                addView(when (type) {
+                    "Transfer" -> Ui.icon(this@ExpenseActivity, R.drawable.tag_card, Ui.tagColor(tag), 24)
+                    "Sent" -> Ui.icon(this@ExpenseActivity, R.drawable.tag_person, Ui.byName(name), 24)
+                    else -> Ui.icon(this@ExpenseActivity, Ui.tagIcon(tag), Ui.tagColor(tag), 24)
+                })
+                if (type == "Sent") contentDescription = "Send to $name"
+                addView(Ui.text(this@ExpenseActivity, name, 14f).apply {
                     gravity = Gravity.CENTER
                     maxLines = 2
                     setPadding(0, dp(5), 0, 0)
@@ -298,16 +314,37 @@ class ExpenseActivity : Activity() {
         input.requestFocus()
     }
 
+    /** Lists everyone borrowed from before, repaid or not; picking one adds this to what they're owed. */
+    private fun askWhoLent(onSave: (String) -> Unit) {
+        val title = "Who did you borrow from?"
+        askPerson(title, Prefs.lenders(this).filter { it.first.isNotEmpty() }, "Someone new",
+            { ask(title, "Name", "Enter their name", onSave) }) { name, _ -> onSave(name) }
+    }
+
     /** Lists everyone still owed money, with what's left; picking one saves the repayment. */
     private fun askWhoWasRepaid(onSave: (String) -> Unit) {
+        val title = "Who did you repay?"
+        askPerson(title, Prefs.owed(this), "Someone else",
+            { ask(title, "Name", "Enter their name", onSave) }) { name, left ->
+            val value = amountInput.text.toString().trim().toDouble()
+            if (value <= left + 0.005) onSave(name)
+            else AlertDialog.Builder(this)
+                .setTitle("That's more than you owe")
+                .setMessage("${Ui.money(left)} is left for ${name.ifEmpty { "this loan" }}. Save ${Ui.money(value)} anyway?")
+                .setPositiveButton("Save") { _, _ -> onSave(name) }
+                .setNegativeButton("Cancel", null)
+                .show().also { Ui.dress(it) }
+        }
+    }
+
+    /** A list of [people] and what each is owed, ending with [other] for a name that isn't there. */
+    private fun askPerson(title: String, people: List<Pair<String, Double>>, other: String,
+                          onOther: () -> Unit, onPick: (String, Double) -> Unit) {
         if (!hasAmount()) return
-        fun someoneElse() = ask("Who did you repay?", "Name", "Enter their name", onSave)
-        val owed = Prefs.owed(this)
-        if (owed.isEmpty()) { someoneElse(); return }
-        val value = amountInput.text.toString().trim().toDouble()
+        if (people.isEmpty()) { onOther(); return }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(8), dp(12), 0) }
         val dlg = AlertDialog.Builder(this)
-            .setTitle("Who did you repay?")
+            .setTitle(title)
             .setView(ScrollView(this).apply { addView(list) })
             .setNegativeButton("Cancel", null)
             .create()
@@ -322,18 +359,10 @@ class ExpenseActivity : Activity() {
             addView(Ui.text(this@ExpenseActivity, label, 16f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(Ui.amount(this@ExpenseActivity, left, 15f, Ui.MUTED))
         })
-        owed.forEach { (name, left) ->
-            row(name.ifEmpty { "No name" }, "${Ui.money(left)} left") {
-                if (value <= left + 0.005) onSave(name)
-                else AlertDialog.Builder(this)
-                    .setTitle("That's more than you owe")
-                    .setMessage("${Ui.money(left)} is left for ${name.ifEmpty { "this loan" }}. Save ${Ui.money(value)} anyway?")
-                    .setPositiveButton("Save") { _, _ -> onSave(name) }
-                    .setNegativeButton("Cancel", null)
-                    .show().also { Ui.dress(it) }
-            }
+        people.forEach { (name, left) ->
+            row(name.ifEmpty { "No name" }, if (left > 0.005) "${Ui.money(left)} left" else "Repaid") { onPick(name, left) }
         }
-        row("Someone else", "") { someoneElse() }
+        row(other, "") { onOther() }
         dlg.show()
         Ui.dress(dlg)
     }
@@ -354,7 +383,9 @@ class ExpenseActivity : Activity() {
         if (!hasAmount()) return
         val value = amountInput.text.toString().trim().toDouble()
         Ui.vibrate(this, 45)
-        val id = UploadWorker.enqueue(this, value, type, category, payment, note)
+        // A card can't send money: that goes from GPay (the sheet does the same)
+        val from = if (type == "Sent" && payment in cards) "GPay" else payment
+        val id = UploadWorker.enqueue(this, value, type, category, from, note)
         Prefs.countUse(this, category)
         added.add(Added(id, value, type, category, note, System.currentTimeMillis()))
 
@@ -388,6 +419,7 @@ class ExpenseActivity : Activity() {
             val what = when {
                 it.category.equals(Prefs.BORROW_TAG, ignoreCase = true) && it.note.isNotEmpty() -> "Borrowed from ${it.note},"
                 it.category.equals(Prefs.REPAY_TAG, ignoreCase = true) && it.note.isNotEmpty() -> "Repaid ${it.note},"
+                it.type == "Sent" -> "Sent to ${Prefs.familyName(this, it.note)},"
                 it.note.isNotEmpty() -> it.note
                 it.type == "Transfer" -> "${Ui.short(it.category)} bill"
                 else -> Ui.short(it.category)

@@ -16,16 +16,21 @@ Everyone in the family signs in with their own Google account; the sheet owner i
   for the last one, until you tap Done. Tags you usually use at that hour come first. The Quick Settings tile and the notification's "Add now" do the same.
 - **Offline.** Entries are saved on the phone first and uploaded by WorkManager when there's internet. Until then they
   show under "Waiting to upload". Each entry has an ID, so a retry never duplicates a row.
-- **In step with each other.** While the app is open it asks the sheet every 8 seconds whether anything changed, and
+- **In step with each other.** While the app is open it asks the sheet every 4 seconds whether anything changed, and
   reloads if so. Pull down to refresh at once.
 - **Cards:** a card purchase shows under "Spent on cards" and doesn't touch what's left. Paying the card's bill does.
-- **Borrowed** asks who the money came from, and **Loan repaid** lists everyone still owed so you can pick one. The name is
+  Tap a card to see what was bought with it.
+- **Income** asks what it is (salary, bonus) and keeps that as the note. Tap **Earned** on Month to see each one.
+- **Borrowed** lists everyone you borrowed from before (or type a new name), and **Loan repaid** lists everyone still owed so you can pick one. The name is
   kept in the entry's note. Month shows what's left per person; someone fully repaid is struck through.
+  Borrowed money adds to what's left and repaying takes it off, from the date in `Lists!I5`. Older loans are only debt.
+- **Send to family** moves money to another member with one entry. What's left goes down for the sender and up for the
+  receiver; the family's totals don't change. The entry's note is the receiver's email.
 - **Nicknames:** the admin taps someone under Settings → Family. They're kept in the sheet's `Nicknames` tab.
 - **Month:** what's left, where it went, everyday spending by day, limits, cards to pay and debt, for the family or one person.
 - **Limits:** the admin sets a monthly limit per tag. They're kept in the sheet's `Budgets` tab, created on first use.
 - **Recap:** past months open with a short summary, and a notification brings it on the 1st at 10 am.
-- **Entries:** tap to edit, hold (or Select) to pick several and delete them. **Settings** is behind your initial, top right.
+- **Entries:** shows the newest 30 or so; **Load more** adds the rest of that month, then a month at a time. Tap to edit, hold (or Select) to pick several and delete them. **Settings** is behind your initial, top right.
 
 ## Look
 Colours and type live in `Ui.kt`; keep `res/values/colors.xml` in step with it. The font is IBM Plex Sans
