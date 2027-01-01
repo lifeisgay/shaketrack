@@ -27,6 +27,7 @@ Everyone in the family signs in with their own Google account; the sheet owner i
 - **Send to family** moves money to another member with one entry. What's left goes down for the sender and up for the
   receiver; the family's totals don't change. The entry's note is the receiver's email.
 - **Nicknames:** the admin taps someone under Settings → Family. They're kept in the sheet's `Nicknames` tab.
+- **Carried over:** each month starts with what was left at the end of the one before, per person too. A shortfall carries over the same way.
 - **Month:** what's left, where it went, everyday spending by day, limits, cards to pay and debt, for the family or one person.
 - **Limits:** the admin sets a monthly limit per tag. They're kept in the sheet's `Budgets` tab, created on first use.
 - **Recap:** past months open with a short summary, and a notification brings it on the 1st at 10 am.

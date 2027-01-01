@@ -62,7 +62,7 @@ const L = { EXP: "A", INC: "B", PAY: "C", EMAILS: "D", CARDS: "E", SAV: "F", FIX
  *   Sent       moved to another family member   -> the family's totals stay the same; what's left goes
  *              down for the sender and up for the receiver, whose email is the note
  *
- * What's left = income + borrowed - loans repaid - spending that wasn't on a card - savings - card bills paid.
+ * What's left = what was left last month + income + borrowed - loans repaid - spending that wasn't on a card - savings - card bills paid.
  * (Borrowed and repaid count from BORROW_COUNTS_FROM on.)
  * A card purchase leaves the balance alone until its bill is paid.
  * The note on a Borrowed or Repayment entry is the person: who it came from, who it went back to.
@@ -568,13 +568,26 @@ function summary(me, d) {
     short: shortName(personKey(r), persons[personKey(r)] || "", nicks)
   });
   let borrowedIn = 0, repaidOut = 0; // the part of borrowed and repaid that counts in what's left
+  let carried = 0, hadMoney = false; // what was left when the month began, and whether any money came in before it
+
+  all.filter(r => r.date < start).forEach(r => {
+    if ((r.type === "Borrowed" || r.type === "Repayment") && r.date < countsFrom) return;
+    const net = netAmount(r.type, r.amount, r.payment, lists.cards);
+    carried += net;
+    if (net > 0) hadMoney = true;
+  });
 
   // Money between family members. For the whole family it cancels out.
   const moves = {};
   let sent = 0, received = 0;
-  if (who) rows.filter(r => r.type === "Sent" && inMonth(r)).forEach(r => {
+  if (who) rows.filter(r => r.type === "Sent" && r.date < end).forEach(r => {
     const from = personKey(r), to = sentTo(r);
     if (from === to || (from !== who && to !== who)) return;
+    if (r.date < start) {
+      carried += to === who ? r.amount : -r.amount;
+      if (to === who) hadMoney = true;
+      return;
+    }
     const other = from === who ? to : from;
     const p = moves[other] = moves[other] || { name: shortName(other, persons[other], nicks), sent: 0, received: 0 };
     if (from === who) { p.sent += r.amount; sent += r.amount; }
@@ -636,7 +649,8 @@ function summary(me, d) {
     debts: owedTo.filter(p => p.left > 0.005 || touched[debtKey(p.name)]),
     card_paid: r2(sum.Transfer), card_spent: r2(cardSpent),
     cash_spent: r2(sum.Expense + sum.Fixed - cardSpent), cash_categories: sorted(cash),
-    left: r2(sum.Income - (sum.Expense + sum.Fixed - cardSpent) - sum.Savings - sum.Transfer - sent + received + borrowedIn - repaidOut),
+    carried: r2(carried), had_money: hadMoney,
+    left: r2(carried + sum.Income - (sum.Expense + sum.Fixed - cardSpent) - sum.Savings - sum.Transfer - sent + received + borrowedIn - repaidOut),
     borrowed_in: r2(borrowedIn), repaid_out: r2(repaidOut),
     sent: r2(sent), received: r2(received),
     moves: Object.keys(moves).map(k => ({ name: moves[k].name, sent: r2(moves[k].sent), received: r2(moves[k].received) })),
@@ -831,6 +845,13 @@ function loansInHand(period) {
   return `(${sumTypes(["Borrowed"], counted)})-(${sumTypes(["Repayment"], counted)})`;
 }
 
+/** What was left when the month starting at `start` began: everything before it. */
+function carriedOver(start) {
+  const before = `${XR.date},"<"&${start}`;
+  return `(${sumTypes(["Income"], before)})-(${sumTypes(["Expense", "Fixed", "Savings", "Transfer"], before)})` +
+    `+${cardSpend("0", start)}+${loansInHand(before)}`;
+}
+
 /** Spending paid with any card in the Lists tab, from one date up to (not including) another. */
 function cardSpend(from, to) {
   return `SUMPRODUCT(((${XR.type}="Expense")+(${XR.type}="Fixed"))*(${XR.date}>=${from})*(${XR.date}<${to})*` +
@@ -876,6 +897,10 @@ function buildDashboard() {
   d.getRange("E4").setValue("Year:").setFontWeight("bold").setFontColor("#334155").setHorizontalAlignment("right");
   d.getRange("F4").setFormula("=YEAR(C4)").setFontWeight("bold").setFontColor(NAVY).setHorizontalAlignment("center");
 
+  d.getRange("I4").setValue("Carried over from last month:").setFontWeight("bold").setFontColor("#334155");
+  d.getRange("J4:K4").merge().setFormula(`=${carriedOver("$C$4")}`).setFontWeight("bold").setFontColor(NAVY)
+    .setNumberFormat('"₹"#,##0.00;[Red]-"₹"#,##0.00').setHorizontalAlignment("right");
+
   // KPI cards: Income | Spent | Saved | Left
   const kpi = (range, title, color, light, formula, sub) => {
     const top = d.getRange(range);
@@ -896,7 +921,7 @@ function buildDashboard() {
     `="Spent on cards: "&TEXT(${onCards},"#,##0")`);
   kpi("I6:K6", "SAVED", VIOLET, "#F5F3FF", `=${sumTypes(["Savings"], month)}`,
     `=IF(B7=0,"",TEXT(I7/B7,"0%")&" of income")`);
-  kpi("L6:N6", "LEFT", GREEN, "#F0FDF4", `=B7-E7-I7-(${sumTypes(["Transfer"], month)})+${loansInHand(month)}`, `="You owe (all time): "&TEXT(${owe},"#,##0")`);
+  kpi("L6:N6", "LEFT", GREEN, "#F0FDF4", `=J4+B7-E7-I7-(${sumTypes(["Transfer"], month)})+${loansInHand(month)}`, `="You owe (all time): "&TEXT(${owe},"#,##0")`);
   d.getRange("L7").setNumberFormat('"₹"#,##0.00;[Red]-"₹"#,##0.00'); // red when overspent
 
   d.getRange("B10:N10").merge().setFormula(
@@ -1057,22 +1082,26 @@ function buildAnnualDashboard() {
   const rows = [
     ["TOTAL SPENDING", m => `=${colLetter(m + 2)}${expTot}+${colLetter(m + 2)}${fixTot}`],
     ["LEFT (cards count when the bill is paid)", m => {
-      const c = colLetter(m + 2); // income - (spending - on cards) - savings - card bills + borrowed - repaid
-      return `=${c}${incTot}-(${c}${s + 1}-${c}${s + 7})-${c}${savTot}-${c}${s + 6}+${loansInHand(inMonth(m))}`;
+      const c = colLetter(m + 2); // carried over + income - (spending - on cards) - savings - card bills + borrowed - repaid
+      return `=IF(${mStart(m)}>TODAY(),"",${c}${s + 8}+${c}${incTot}-(${c}${s + 1}-${c}${s + 7})-${c}${savTot}-${c}${s + 6}+${loansInHand(inMonth(m))})`;
     }],
     ["SAVINGS RATE", m => `=IF(${colLetter(m + 2)}${incTot}=0,"",${colLetter(m + 2)}${savTot}/${colLetter(m + 2)}${incTot})`],
     ["BORROWED", m => `=${sumTypes(["Borrowed"], inMonth(m))}`],
     ["LOAN REPAID", m => `=${sumTypes(["Repayment"], inMonth(m))}`],
     ["CARD BILLS PAID (not spending)", m => `=${sumTypes(["Transfer"], inMonth(m))}`],
-    ["SPENT ON CARDS", m => `=${cardSpend(mStart(m), `EDATE(${mStart(m)},1)`)}`]
+    ["SPENT ON CARDS", m => `=${cardSpend(mStart(m), `EDATE(${mStart(m)},1)`)}`],
+    ["CARRIED OVER FROM THE MONTH BEFORE", m => `=IF(${mStart(m)}>TODAY(),"",${m ? `${colLetter(m + 1)}${s + 2}` : carriedOver(mStart(0))})`]
   ];
   rows.forEach((def, i) => {
     const r = s + 1 + i, f = [];
     for (let m = 0; m < 12; m++) f.push(def[1](m));
-    // Year column: sum, except the rate which is recomputed from the year totals
-    f.push(def[0] === "SAVINGS RATE" ? `=IF(N${incTot}=0,"",N${savTot}/N${incTot})` : `=SUM(B${r}:M${r})`);
+    // Year column: a sum, except the rate (from the year totals), what's left (now, or at the year's end)
+    // and what was carried over (into the year)
+    f.push(def[0] === "SAVINGS RATE" ? `=IF(N${incTot}=0,"",N${savTot}/N${incTot})`
+      : def[0].indexOf("LEFT") === 0 ? `=IF(COUNT(B${r}:M${r})=0,"",INDEX(B${r}:M${r},1,COUNT(B${r}:M${r})))`
+      : def[0].indexOf("CARRIED") === 0 ? `=B${r}` : `=SUM(B${r}:M${r})`);
     a.getRange(r, 1).setValue(def[0]);
-    const fmt = def[0] === "SAVINGS RATE" ? "0%" : def[0].indexOf("LEFT") === 0 ? '"₹"#,##0.00;[Red]-"₹"#,##0.00' : INR;
+    const fmt = def[0] === "SAVINGS RATE" ? "0%" : /^(LEFT|CARRIED)/.test(def[0]) ? '"₹"#,##0.00;[Red]-"₹"#,##0.00' : INR;
     a.getRange(r, 2, 1, 13).setFormulas([f]).setNumberFormat(fmt);
     a.getRange(r, 1, 1, 14).setFontWeight(i < 3 ? "bold" : "normal")
       .setBackground(i < 3 ? "#DCFCE7" : "#F8FAFC").setFontColor(i < 3 ? "#15803D" : "#475569");

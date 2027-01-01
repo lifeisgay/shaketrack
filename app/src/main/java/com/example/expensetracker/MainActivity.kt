@@ -30,6 +30,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * The app: Google sign-in, then
@@ -473,7 +474,7 @@ class MainActivity : Activity() {
         } ?: byTag
         holder.addView(monthPanel(j.optDouble("income", 0.0), j.optDouble("expense", 0.0) - onCards, j.optDouble("savings", 0.0),
             j.optDouble("card_paid", 0.0), onCards, cashTags, j.optDouble("sent", 0.0), j.optDouble("received", 0.0),
-            j.optDouble("borrowed_in", 0.0), j.optDouble("repaid_out", 0.0),
+            j.optDouble("borrowed_in", 0.0), j.optDouble("repaid_out", 0.0), j.optDouble("carried", 0.0), j.optBoolean("had_money"),
             j.optJSONArray("earnings")?.takeIf { it.length() > 0 }?.let { { earnedDialog(j) } }))
         cardPanel(holder, cards)
 
@@ -649,30 +650,33 @@ class MainActivity : Activity() {
     }
 
     /**
-     * What's left, over one strip that is the whole month's income: a piece for each tag it was
+     * What's left, over one strip that is everything there was to spend: a piece for each tag it was
      * spent on, pieces for card bills and what was put away, and the empty end is what's left.
      * [spent] and [byTag] leave out card purchases ([onCards]); [bills] is card bills paid.
      * [sent] and [received] is money between family members, for one person's month.
      * [borrowed] and [repaid] leave out loans from before they counted in what's left.
+     * [carried] is what was left when the month began, below zero if it was overspent; [hadMoney] is
+     * whether any money had come in before it.
      * [onEarned] opens what was earned, when there's anything to list.
      */
     private fun monthPanel(income: Double, spent: Double, saved: Double, bills: Double, onCards: Double, byTag: List<Pair<String, Double>>,
                            sent: Double, received: Double, borrowed: Double, repaid: Double,
+                           carried: Double, hadMoney: Boolean,
                            onEarned: (() -> Unit)?): View {
         val cameIn = income + received + borrowed
-        val left = cameIn - spent - saved - bills - sent - repaid
+        val left = carried + cameIn - spent - saved - bills - sent - repaid
         val panel = Ui.panel(this, padDp = 20).apply {
             setPadding(paddingLeft, dp(18), paddingRight, dp(18))
             (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
         }
         // Someone who only logs spending has nothing to be over: lead with what they spent
-        val spender = person != null && cameIn + sent + repaid == 0.0 && spent + onCards > 0
-        // Below zero only because of what was sent on or repaid isn't overspending
-        val below = if (left + sent + repaid >= 0) "Short" else "Overspent"
+        val spender = person != null && !hadMoney && cameIn + sent + repaid == 0.0 && spent + onCards > 0
+        // Below zero only because of what was sent on, repaid or already short isn't overspending
+        val below = if (left + sent + repaid - minOf(carried, 0.0) >= 0) "Short" else "Overspent"
         panel.addView(Ui.text(this, if (spender) "Spent" else if (left >= 0) "Left" else below, 15f, Ui.MUTED))
         panel.addView(Ui.amount(this, Ui.money(if (spender) spent else left), 44f, if (spender || left >= 0) Ui.TEXT else Ui.RED).apply { typeface = Ui.BOLD; letterSpacing = -0.025f })
 
-        val whole = maxOf(cameIn, spent + saved + bills + sent + repaid)
+        val whole = maxOf(cameIn + maxOf(carried, 0.0), spent + saved + bills + sent + repaid)
         if (whole > 0) {
             class Piece(val v: Double, val color: Int, val icon: Int?)
             val pieces = byTag.take(5).mapTo(mutableListOf()) { (t, v) -> Piece(v, Ui.tagColor(t), Ui.tagIcon(t)) }
@@ -684,7 +688,7 @@ class MainActivity : Activity() {
             if (left > 0) pieces += Piece(left, Ui.RAISED, null)
             val strip = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                contentDescription = "Spent ${Ui.money(spent)}, card bills ${Ui.money(bills)}, saved ${Ui.money(saved)}, sent ${Ui.money(sent)}, repaid ${Ui.money(repaid)}, of ${Ui.money(cameIn)} in"
+                contentDescription = "Spent ${Ui.money(spent)}, card bills ${Ui.money(bills)}, saved ${Ui.money(saved)}, sent ${Ui.money(sent)}, repaid ${Ui.money(repaid)}, of ${Ui.money(cameIn + maxOf(carried, 0.0))}"
                 pieces.forEachIndexed { i, p ->
                     addView(FrameLayout(this@MainActivity).apply {
                         background = Ui.round(this@MainActivity, p.color, 7)
@@ -707,6 +711,7 @@ class MainActivity : Activity() {
         }
 
         val figures = listOf("Earned" to income, "Spent" to spent, "Saved" to saved) +
+            (if (abs(carried) > 0.005 && !spender) listOf("From ${monthBefore()}" to carried) else emptyList()) +
             (if (bills > 0) listOf("Card bills" to bills) else emptyList()) +
             (if (borrowed > 0) listOf("Borrowed" to borrowed) else emptyList()) +
             (if (repaid > 0) listOf("Repaid" to repaid) else emptyList()) +
@@ -743,12 +748,17 @@ class MainActivity : Activity() {
         return panel
     }
 
+    private fun monthBefore(): String =
+        SimpleDateFormat("MMMM", Locale.getDefault()).format((month.clone() as Calendar).apply { add(Calendar.MONTH, -1) }.time)
+
     /** Every income entry behind "Earned", then money that came in without being earned. */
     private fun earnedDialog(j: JSONObject) {
         val a = j.optJSONArray("earnings") ?: return
         detailDialog("Earned", a, "Total earned", j.optDouble("income", 0.0)) { line ->
             val borrowed = j.optDouble("borrowed_in", 0.0)
             val received = j.optDouble("received", 0.0)
+            val carried = j.optDouble("carried", 0.0)
+            if (carried > 0.005) line("Left from ${monthBefore()}", "Carried over, not earned this month", carried)
             if (borrowed > 0) line("Borrowed", "To be repaid, not earned", borrowed)
             if (received > 0) line("Received from family", "Not earned", received)
         }
